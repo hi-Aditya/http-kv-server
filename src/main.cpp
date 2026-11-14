@@ -8,17 +8,21 @@
 #include <cstring>
 #include <string_view>
 
-#include "net/event_loop.hpp"
+#include "server.hpp"
 #include "util/log.hpp"
 
 namespace {
 
-int g_stop_fd = -1;
+constexpr size_t kMaxIo = 64;
+int g_stop_fds[kMaxIo];
+size_t g_n_stop_fds = 0;
 
 extern "C" void on_signal(int) {
-  uint64_t one = 1;
-  ssize_t r = write(g_stop_fd, &one, sizeof one);  // async-signal-safe; result irrelevant
-  (void)r;
+  const uint64_t one = 1;
+  for (size_t i = 0; i < g_n_stop_fds; ++i) {
+    ssize_t r = write(g_stop_fds[i], &one, sizeof one);  // async-signal-safe; result irrelevant
+    (void)r;
+  }
 }
 
 template <class T>
@@ -29,14 +33,15 @@ bool parse_num(const char* s, T& out) {
 }
 
 int usage() {
-  std::fputs("usage: kvx [--bind IPV4] [--port N] [--max-conns N] [--idle-ms N] [--mem-mb N]\n", stderr);
+  std::fputs("usage: kvx [--bind IPV4] [--port N] [--max-conns N] [--idle-ms N] [--mem-mb N]\n"
+             "           [--shards N] [--io-threads N] [--ring-slots N]\n", stderr);
   return 2;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  kvx::Options opt;
+  kvx::ServerOptions opt;
   size_t mem_mb = 256;
   for (int i = 1; i < argc; i += 2) {
     std::string_view k = argv[i];
@@ -46,6 +51,9 @@ int main(int argc, char** argv) {
     else if (k == "--port") ok = parse_num(argv[i + 1], opt.port);
     else if (k == "--max-conns") ok = parse_num(argv[i + 1], opt.max_conns) && opt.max_conns > 0;
     else if (k == "--mem-mb") ok = parse_num(argv[i + 1], mem_mb) && mem_mb >= 1 && mem_mb <= (1u << 20);
+    else if (k == "--shards") ok = parse_num(argv[i + 1], opt.shards) && opt.shards >= 1 && opt.shards <= 256;
+    else if (k == "--io-threads") ok = parse_num(argv[i + 1], opt.io_threads) && opt.io_threads >= 1 && opt.io_threads <= kMaxIo;
+    else if (k == "--ring-slots") ok = parse_num(argv[i + 1], opt.ring_slots) && opt.ring_slots >= 2;
     else if (k == "--idle-ms") ok = parse_num(argv[i + 1], opt.idle_ms) && opt.idle_ms > 0;
     if (!ok) return usage();
   }
@@ -67,16 +75,15 @@ int main(int argc, char** argv) {
   }
 
   try {
-    kvx::StoreConfig sc;
-    sc.mem_limit = mem_mb << 20;
-    if (getrandom(&sc.seed, sizeof sc.seed, 0) != static_cast<ssize_t>(sizeof sc.seed)) {
+    opt.mem_limit = mem_mb << 20;
+    if (getrandom(&opt.seed, sizeof opt.seed, 0) != static_cast<ssize_t>(sizeof opt.seed)) {
       KVX_WARN("getrandom failed");
       return 1;
     }
-    kvx::Store store(sc);
-    kvx::Metrics metrics;
-    kvx::EventLoop loop(opt, store, metrics);
-    g_stop_fd = loop.stop_fd();
+    kvx::Server server(opt);
+    const std::vector<int> fds = server.stop_fds();
+    for (size_t i = 0; i < fds.size(); ++i) g_stop_fds[i] = fds[i];
+    g_n_stop_fds = fds.size();
 
     struct sigaction sa{};
     sa.sa_handler = on_signal;
@@ -87,10 +94,10 @@ int main(int argc, char** argv) {
     }
     signal(SIGPIPE, SIG_IGN);  // sends also use MSG_NOSIGNAL
 
-    std::printf("listening %s:%u\n", opt.bind.c_str(), loop.port());
+    std::printf("listening %s:%u\n", opt.bind.c_str(), server.port());
     std::fflush(stdout);
-    loop.run();
-    KVX_INFO("shutdown: %lu requests served", static_cast<unsigned long>(metrics.requests));
+    server.run();
+    KVX_INFO("shutdown");
   } catch (const std::exception& e) {
     KVX_WARN("fatal: %s", e.what());
     return 1;

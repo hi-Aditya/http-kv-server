@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """KVX M1 functional tests: semantics, pipelining, 1k connections, conn cap, slow reader.
 Usage: functional.py /path/to/kvx   (spawns its own server instances on ephemeral ports)"""
-import os, re, resource, signal, socket, subprocess, sys, time
+import os, re, resource, signal, socket, subprocess, sys, tempfile, time
 
 BIN = sys.argv[1]
+EXTRA = os.environ.get("KVX_ARGS", "").split()   # e.g. "--shards 4 --io-threads 3" for the multi-thread run
 MAX_BODY = 1024 * 1024
 failures = []
 
@@ -14,10 +15,14 @@ def check(cond, msg):
 
 class Server:
     def __init__(self, *args):
-        self.p = subprocess.Popen([BIN, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.err = tempfile.TemporaryFile()   # a file, not a pipe: sanitizer reports can be large
+        self.p = subprocess.Popen([BIN, "--port", "0", *EXTRA, *args], stdout=subprocess.PIPE, stderr=self.err, text=True)
         m = re.match(r"listening (\S+):(\d+)", self.p.stdout.readline())
-        assert m, "server did not start: " + self.p.stderr.read()
+        assert m, "server did not start: " + self.stderr_text()
         self.port = int(m.group(2))
+    def stderr_text(self):
+        self.err.seek(0)
+        return self.err.read().decode(errors="replace")
     def conn(self, rcvbuf=None):
         s = socket.socket()
         if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
@@ -34,6 +39,7 @@ class Server:
         try: rc = self.p.wait(10)
         except subprocess.TimeoutExpired: self.p.kill(); rc = -1
         check(rc == 0, f"clean shutdown on SIGTERM (rc={rc})")
+        if rc != 0: print(self.stderr_text()[-4000:])
 
 def recv_response(s, buf=b""):
     """Read one response; returns (status, headers, body, leftover)."""
@@ -137,7 +143,7 @@ def test_1k_connections(srv):
     check(srv.metric("kvx_connections_active") <= 2, "connections released after close")
 
 def test_conn_cap():
-    srv = Server("--max-conns", "8")
+    srv = Server("--max-conns", "8", "--io-threads", "1")
     held = [srv.conn() for _ in range(8)]
     for s in held: request(s, "GET", "/health")
     extra = srv.conn()
@@ -204,7 +210,7 @@ def test_ttl():
     srv.stop()
 
 def test_mem_limit_small():
-    srv = Server("--mem-mb", "1")
+    srv = Server("--mem-mb", "1", "--shards", "1")
     s = srv.conn()
     check(metrics(srv)["kvx_memory_limit_bytes"] == 1 << 20, "limit reported")
     check(request(s, "PUT", "/kv/huge", b"x" * MAX_BODY)[0] == 413, "1 MiB value under 1 MiB cap -> 413")
@@ -256,12 +262,57 @@ def test_write_flood():
     print(f"  baseline RSS before flood: {base/1024:.1f} MB")
     srv.stop()
 
+def labeled(srv, name):
+    s = srv.conn(); body = request(s, "GET", "/metrics")[2].decode(); s.close()
+    return [int(m.group(1)) for m in re.finditer(rf'^{name}\{{shard="\d+"\}} (\d+)$', body, re.M)]
+
+def test_shard_spread():
+    srv = Server("--shards", "4", "--io-threads", "1")
+    check(flood(srv, [(f"spread{i}", b"v") for i in range(800)]), "800 puts accepted")
+    reqs = labeled(srv, "kvx_shard_requests_total")
+    check(len(reqs) == 4 and sum(reqs) == 800 and min(reqs) > 120, f"keys spread over all shards: {reqs}")
+    check(labeled(srv, "kvx_shard_queue_depth") == [0, 0, 0, 0], "queues drained")
+    s = srv.conn()
+    check(all(request(s, "GET", f"/kv/spread{i}")[2] == b"v" for i in range(0, 800, 7)), "every key readable via its shard")
+    srv.stop()
+
+def test_overload():
+    # Tiny request ring + a burst from many connections: excess is shed with 503, never queued.
+    srv = Server("--shards", "1", "--io-threads", "1", "--ring-slots", "2")
+    n = 300
+    socks = [srv.conn() for _ in range(n)]
+    for i, s in enumerate(socks): s.sendall(req_bytes("PUT", f"/kv/o{i}", b"v"))
+    codes = [recv_response(s)[0] for s in socks]
+    shed = codes.count(503)
+    check(set(codes) <= {201, 503} and shed > 0 and codes.count(201) > 0, f"burst: {codes.count(201)} stored, {shed} shed")
+    check(labeled_or_metric(srv, "kvx_overloaded_total") == shed, "overloaded counter matches shed responses")
+    for i, s in enumerate(socks):   # shed requests stored nothing; accepted ones are all there
+        st = request(s, "GET", f"/kv/o{i}")[0]
+        if codes[i] == 201: check(st == 200, f"accepted put o{i} present")
+        else: check(st in (404, 503), f"shed put o{i} absent")
+    check(request(srv.conn(), "PUT", "/kv/after", b"ok")[0] == 201, "server healthy after overload")
+    print(f"  overload: {codes.count(201)} stored, {shed} shed of {n}")
+    srv.stop()
+
+def labeled_or_metric(srv, name): return metrics(srv)[name]
+
+def test_shutdown_under_load():
+    # SIGTERM while requests are in flight at the shards must neither hang nor touch freed memory.
+    for it in range(12):
+        srv = Server("--shards", "4", "--io-threads", "2")
+        socks = [srv.conn() for _ in range(64)]
+        for i, s in enumerate(socks): s.sendall(req_bytes("PUT", f"/kv/sd{i}", b"x" * 100000))
+        time.sleep(0.002 * (it % 4))
+        srv.stop()
+        for s in socks: s.close()
+
 def main():
     srv = Server("--idle-ms", "5000")
     for t in (test_semantics, test_protocol, test_1k_connections):
         print("==", t.__name__); t(srv)
     srv.stop()
-    for t in (test_ttl, test_mem_limit_small, test_write_flood, test_conn_cap, test_slow_reader):
+    for t in (test_ttl, test_mem_limit_small, test_write_flood, test_shard_spread, test_overload, test_conn_cap,
+              test_slow_reader, test_shutdown_under_load):
         print("==", t.__name__); t()
     print("FAILED" if failures else "all functional tests passed")
     sys.exit(1 if failures else 0)

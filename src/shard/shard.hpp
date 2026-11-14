@@ -1,0 +1,81 @@
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "http/handler.hpp"
+#include "metrics.hpp"
+#include "util/notifier.hpp"
+#include "util/spsc_ring.hpp"
+
+namespace kvx {
+
+// What an I/O thread hands to a shard. key/value point into the connection's read buffer (or its
+// key buffer), which the I/O thread leaves untouched until the completion comes back; the shard
+// appends the HTTP response to *out, so no payload byte is copied across threads twice.
+struct Req {
+  void* tag;  // opaque; echoed back in the completion
+  std::string* out;
+  http::KvCall call;
+  std::string_view value;
+  bool keep_alive;
+};
+
+// Shared-nothing shards: one thread and one Store per shard, no locks on the data path. For each
+// (I/O thread, shard) pair there is one SPSC request ring (I/O -> shard) and one SPSC completion
+// ring (shard -> I/O). Sizing rule that makes completion pushes infallible: an I/O thread has at
+// most one request in flight per connection, so done_slots >= its max connections.
+class ShardSet {
+ public:
+  struct Options {
+    size_t shards = 4, io_threads = 1;
+    size_t req_slots = 1024, done_slots = 1024;
+    size_t mem_limit = 256u << 20;  // total; split evenly across shards
+    uint64_t seed = 0;
+  };
+
+  explicit ShardSet(const Options& opt);  // throws std::invalid_argument / std::bad_alloc
+  ~ShardSet();
+  ShardSet(const ShardSet&) = delete;
+  ShardSet& operator=(const ShardSet&) = delete;
+
+  void start();
+  // Precondition: every I/O thread has stopped submitting and has seen all its completions.
+  // Idempotent; the destructor calls it.
+  void stop();
+
+  size_t shards() const { return n_; }
+  size_t route(std::string_view key) const;
+
+  // ---- I/O-thread side (thread `io` only) ----
+  bool submit(size_t io, size_t shard, const Req& r) { return req_[io * n_ + shard]->push(r); }
+  void kick(size_t shard);  // call after one or more submits to that shard
+  Notifier& io_notifier(size_t io) { return *io_notif_[io]; }
+  bool done_pending(size_t io) const;  // seq_cst re-check for the sleep protocol
+  template <class F>
+  void poll_done(size_t io, F&& on_done) {
+    for (size_t s = 0; s < n_; ++s) {
+      Done d;
+      while (done_[s * nio_ + io]->pop(d)) on_done(d.tag);
+    }
+  }
+
+  ShardSnapshot snapshot(size_t shard) const;  // any thread
+
+ private:
+  struct Done { void* tag; };
+  class Shard;
+  size_t n_, nio_;
+  uint64_t seed_;
+  std::vector<std::unique_ptr<SpscRing<Req>>> req_;    // [io * n_ + shard]
+  std::vector<std::unique_ptr<SpscRing<Done>>> done_;  // [shard * nio_ + io]
+  std::vector<std::unique_ptr<Notifier>> io_notif_;
+  std::vector<std::unique_ptr<Shard>> shards_;
+  bool started_ = false;
+};
+
+}  // namespace kvx

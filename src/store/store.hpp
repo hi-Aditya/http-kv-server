@@ -32,6 +32,7 @@ class Store {
   size_t sweep(int64_t now_ms, size_t max_buckets);
 
   Stats stats() const;
+  bool has_ttl() const { return ttl_count_ != 0; }
   bool check(size_t* max_chain = nullptr) const;  // walks the whole table; for tests
   static size_t entry_cost(size_t klen, size_t vlen);
 
