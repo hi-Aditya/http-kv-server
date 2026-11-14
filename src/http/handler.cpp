@@ -78,22 +78,34 @@ Route route(const Request& rq, std::string& keybuf, KvCall& call, std::string& o
   }
 }
 
-void execute(Store& store, const KvCall& call, std::string_view value, bool ka, int64_t now, std::string& out) {
+Mutation execute(Store& store, const KvCall& call, std::string_view value, bool ka, int64_t now, bool read_only,
+                 std::string& out) {
+  if (read_only && call.op != Op::Get) {
+    append_response(out, 503, "read-only: write-ahead log failed\n", ka);
+    return {};
+  }
   switch (call.op) {
     case Op::Get:
-      if (std::string_view v; store.get(call.key, now, v)) return append_response(out, 200, v, ka, "application/octet-stream");
-      return append_response(out, 404, "not found\n", ka);
-    case Op::Put:
+      if (std::string_view v; store.get(call.key, now, v)) append_response(out, 200, v, ka, "application/octet-stream");
+      else append_response(out, 404, "not found\n", ka);
+      return {};
+    case Op::Put: {
+      const int64_t expire = call.ttl_ms > 0 ? now + call.ttl_ms : 0;
       switch (store.put(call.key, value, call.ttl_ms, now)) {
-        case PutResult::Created: return append_response(out, 201, "", ka);
-        case PutResult::Replaced: return append_response(out, 200, "", ka);
-        case PutResult::TooLarge: return append_response(out, 413, "value exceeds memory limit\n", ka);
-        case PutResult::NoMemory: return append_response(out, 503, "out of memory\n", ka);
+        case PutResult::Created: append_response(out, 201, "", ka); return {Mutation::Put, expire};
+        case PutResult::Replaced: append_response(out, 200, "", ka); return {Mutation::Put, expire};
+        case PutResult::TooLarge: append_response(out, 413, "value exceeds memory limit\n", ka); return {};
+        case PutResult::NoMemory: append_response(out, 503, "out of memory\n", ka); return {};
       }
-      return append_response(out, 500, "", ka);
+      append_response(out, 500, "", ka);
+      return {};
+    }
     case Op::Del:
-      return store.del(call.key, now) ? append_response(out, 204, "", ka) : append_response(out, 404, "not found\n", ka);
+      if (store.del(call.key, now)) { append_response(out, 204, "", ka); return {Mutation::Del, 0}; }
+      append_response(out, 404, "not found\n", ka);
+      return {};
   }
+  return {};
 }
 
 }  // namespace kvx::http

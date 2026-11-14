@@ -23,6 +23,7 @@ struct Metrics {
 // Published by each shard thread after every batch.
 struct ShardSnapshot {
   uint64_t keys = 0, mem_used = 0, mem_limit = 0, evictions = 0, expired = 0, requests = 0, queue_depth = 0;
+  uint64_t wal_commits = 0, wal_records = 0, wal_bytes = 0, wal_syncs = 0, wal_sync_ns = 0, read_only = 0;
 };
 
 inline void render_metrics(std::string& out, std::span<const Metrics> io, std::span<const ShardSnapshot> sh) {
@@ -44,6 +45,12 @@ inline void render_metrics(std::string& out, std::span<const Metrics> io, std::s
   line("kvx_memory_limit_bytes", "gauge", sum_sh(&ShardSnapshot::mem_limit));
   line("kvx_evictions_total", "counter", sum_sh(&ShardSnapshot::evictions));
   line("kvx_expired_total", "counter", sum_sh(&ShardSnapshot::expired));
+  line("kvx_wal_commits_total", "counter", sum_sh(&ShardSnapshot::wal_commits));  // records/commits = mean group-commit size
+  line("kvx_wal_records_total", "counter", sum_sh(&ShardSnapshot::wal_records));
+  line("kvx_wal_bytes_total", "counter", sum_sh(&ShardSnapshot::wal_bytes));
+  line("kvx_wal_fsyncs_total", "counter", sum_sh(&ShardSnapshot::wal_syncs));
+  line("kvx_wal_fsync_nanoseconds_total", "counter", sum_sh(&ShardSnapshot::wal_sync_ns));  // / fsyncs = mean fsync time
+  line("kvx_shards_read_only", "gauge", sum_sh(&ShardSnapshot::read_only));
   out += "# TYPE kvx_shard_requests_total counter\n# TYPE kvx_shard_queue_depth gauge\n";
   for (size_t i = 0; i < sh.size(); ++i) {
     const std::string l = "{shard=\"" + std::to_string(i) + "\"} ";

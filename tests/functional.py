@@ -306,13 +306,85 @@ def test_shutdown_under_load():
         srv.stop()
         for s in socks: s.close()
 
+def start_fails(*args):
+    r = subprocess.run([BIN, "--port", "0", *EXTRA, *args], capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stderr
+
+def wal_files(d): return sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".wal"))
+
+def test_persistence():
+    import shutil
+    for mode in ("always", "everysec", "none"):
+        d = tempfile.mkdtemp(prefix="kvx_fn_")
+        args = ["--data-dir", d, "--durability", mode, "--shards", "4"]
+        srv = Server(*args); s = srv.conn()
+        check(all(request(s, "PUT", f"/kv/p{i}", f"v{i}".encode())[0] == 201 for i in range(300)), f"{mode}: puts")
+        check(all(request(s, "DELETE", f"/kv/p{i}")[0] == 204 for i in range(0, 300, 3)), f"{mode}: deletes")
+        request(s, "PUT", "/kv/ttlkey?ttl=1", b"t"); request(s, "PUT", "/kv/long?ttl=3600", b"l")
+        big = os.urandom(MAX_BODY); request(s, "PUT", "/kv/big", big)
+        m = metrics(srv)
+        check(m["kvx_wal_records_total"] == 300 + 100 + 3 and m["kvx_wal_commits_total"] >= 1, f"{mode}: wal metrics {m['kvx_wal_records_total']}")
+        check(m["kvx_wal_fsyncs_total"] == (m["kvx_wal_commits_total"] if mode == "always" else m["kvx_wal_fsyncs_total"]) and
+              (mode != "none" or m["kvx_wal_fsyncs_total"] == 0), f"{mode}: fsync count matches the mode")
+        s.close()
+        srv.stop()                                   # clean shutdown (SIGTERM)
+        time.sleep(1.3)                              # ttlkey expires while the server is down
+        srv = Server(*args); s = srv.conn()
+        ok = all((request(s, "GET", f"/kv/p{i}")[0] == 404) if i % 3 == 0 else (request(s, "GET", f"/kv/p{i}")[2] == f"v{i}".encode()) for i in range(300))
+        check(ok, f"{mode}: state intact after clean restart")
+        check(request(s, "GET", "/kv/ttlkey")[0] == 404 and request(s, "GET", "/kv/long")[2] == b"l", f"{mode}: expiry honoured across restart")
+        check(request(s, "GET", "/kv/big")[2] == big, f"{mode}: 1 MiB value survives restart")
+        request(s, "PUT", "/kv/after", b"kill9")
+        srv.p.kill(); srv.p.wait(); s.close()      # kill -9: no clean shutdown
+        srv = Server(*args); s = srv.conn()
+        check(request(s, "GET", "/kv/after")[2] == b"kill9" and request(s, "GET", "/kv/p1")[2] == b"v1", f"{mode}: state intact after kill -9")
+        s.close(); srv.stop()
+        if mode != "always": shutil.rmtree(d); continue
+
+        rc, err = start_fails(*args[:-1], "2")       # same dir, different shard count
+        check(rc != 0 and "resharding" in err, "refuses a different --shards")
+        srv = Server(*args)
+        rc, err = start_fails(*args)
+        check(rc != 0 and "locked" in err, "second server on the same data dir refused")
+        srv.stop()
+        biggest = max(wal_files(d), key=os.path.getsize)
+        with open(biggest, "r+b") as f:             # simulate a torn append: chop the last record's tail
+            f.truncate(os.path.getsize(biggest) - 5)
+        srv = Server(*args); s = srv.conn()
+        check("torn tail" in srv.stderr_text() and metrics(srv)["kvx_keys"] >= 200, "torn tail truncated and logged, server starts")
+        s.close(); srv.stop()
+        with open(biggest, "r+b") as f:             # damage in the middle of acknowledged data
+            f.seek(40); b = f.read(1); f.seek(40); f.write(bytes([b[0] ^ 0xFF]))
+        rc, err = start_fails(*args)
+        check(rc != 0 and "corrupt" in err, "mid-log corruption refuses to start")
+        shutil.rmtree(d)
+
+def test_group_commit():
+    import shutil, threading
+    def run(*extra):
+        d = tempfile.mkdtemp(prefix="kvx_fn_")
+        srv = Server("--data-dir", d, "--durability", "always", "--shards", "1", "--io-threads", "1", *extra)
+        socks = [srv.conn() for _ in range(64)]
+        def worker(i):
+            for j in range(40): request(socks[i], "PUT", f"/kv/g{i}_{j}", b"x")
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(64)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        m = metrics(srv)
+        srv.stop(); shutil.rmtree(d)
+        return m
+    m = run()
+    check(m["kvx_wal_records_total"] == 64 * 40 and m["kvx_wal_fsyncs_total"] == m["kvx_wal_commits_total"], "every write logged, one fsync per commit")
+    print(f"  group commit: {m['kvx_wal_records_total']} records in {m['kvx_wal_commits_total']} commits / {m['kvx_wal_fsyncs_total']} fsyncs")
+    m1 = run("--max-batch", "1")
+    check(m1["kvx_wal_commits_total"] == m1["kvx_wal_records_total"] == 64 * 40, "--max-batch 1: one commit (and fsync) per request")
+
 def main():
     srv = Server("--idle-ms", "5000")
     for t in (test_semantics, test_protocol, test_1k_connections):
         print("==", t.__name__); t(srv)
     srv.stop()
     for t in (test_ttl, test_mem_limit_small, test_write_flood, test_shard_spread, test_overload, test_conn_cap,
-              test_slow_reader, test_shutdown_under_load):
+              test_slow_reader, test_shutdown_under_load, test_persistence, test_group_commit):
         print("==", t.__name__); t()
     print("FAILED" if failures else "all functional tests passed")
     sys.exit(1 if failures else 0)

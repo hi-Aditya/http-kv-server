@@ -7,21 +7,29 @@
 namespace kvx {
 namespace {
 
-ShardSet::Options shard_options(const ServerOptions& o, size_t conns_per_io) {
+ShardSet::Options shard_options(const ServerOptions& o, size_t conns_per_io, const std::optional<DataDir>& dir) {
   ShardSet::Options s;
   s.shards = o.shards;
   s.io_threads = o.io_threads;
   s.done_slots = conns_per_io;  // one in-flight request per connection: completions never overflow
   s.req_slots = o.ring_slots ? o.ring_slots : conns_per_io;
   s.mem_limit = o.mem_limit;
-  s.seed = o.seed;
+  s.max_batch = o.max_batch;
+  s.seed = dir ? dir->seed() : o.seed;
+  if (dir) {
+    s.data_dir = o.data_dir;
+    s.durability = o.durability;
+    for (size_t i = 0; i < o.shards; ++i) s.wal_paths.push_back(dir->wal_path(i));
+  }
   return s;
 }
 
 }  // namespace
 
 Server::Server(const ServerOptions& o)
-    : shards_(shard_options(o, (o.max_conns + o.io_threads - 1) / o.io_threads)), metrics_(o.io_threads) {
+    : dir_(o.data_dir.empty() ? std::nullopt : std::optional<DataDir>(std::in_place, o.data_dir, static_cast<uint32_t>(o.shards), o.seed)),
+      shards_(shard_options(o, (o.max_conns + o.io_threads - 1) / o.io_threads, dir_)),
+      metrics_(o.io_threads) {
   Options net;
   net.bind = o.bind;
   net.port = o.port;

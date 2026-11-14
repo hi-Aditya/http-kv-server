@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -9,6 +10,7 @@
 
 #include "http/handler.hpp"
 #include "metrics.hpp"
+#include "persist/wal.hpp"
 #include "util/notifier.hpp"
 #include "util/spsc_ring.hpp"
 
@@ -36,9 +38,15 @@ class ShardSet {
     size_t req_slots = 1024, done_slots = 1024;
     size_t mem_limit = 256u << 20;  // total; split evenly across shards
     uint64_t seed = 0;
+    size_t max_batch = SIZE_MAX;  // cap on requests per group commit; 1 = per-request fsync (the baseline for measuring group commit)
+    std::string data_dir;  // empty = in-memory only; else shard i logs to <data_dir>/shard-i.wal
+    wal::Durability durability = wal::Durability::Always;
+    std::vector<std::string> wal_paths;  // filled by the caller when data_dir is set (one per shard)
   };
 
-  explicit ShardSet(const Options& opt);  // throws std::invalid_argument / std::bad_alloc
+  // Recovers every shard's WAL before returning. Throws std::invalid_argument / std::bad_alloc,
+  // std::runtime_error (corrupt WAL: refuse to start) or std::system_error.
+  explicit ShardSet(const Options& opt);
   ~ShardSet();
   ShardSet(const ShardSet&) = delete;
   ShardSet& operator=(const ShardSet&) = delete;
@@ -69,7 +77,7 @@ class ShardSet {
  private:
   struct Done { void* tag; };
   class Shard;
-  size_t n_, nio_;
+  size_t n_, nio_, max_batch_;
   uint64_t seed_;
   std::vector<std::unique_ptr<SpscRing<Req>>> req_;    // [io * n_ + shard]
   std::vector<std::unique_ptr<SpscRing<Done>>> done_;  // [shard * nio_ + io]

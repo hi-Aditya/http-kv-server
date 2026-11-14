@@ -24,8 +24,15 @@ enum class Route { Local, Kv, Metrics };
 // Metrics: the caller renders the page (it needs data from every thread).
 Route route(const Request& req, std::string& keybuf, KvCall& call, std::string& out);
 
+// What a call changed, so the shard can log exactly that. Put carries the absolute expiry.
+struct Mutation {
+  enum Kind : uint8_t { None, Put, Del } kind = None;
+  int64_t expire_ms = 0;
+};
+
 // Shard-thread side: run the call against the shard's store, append the response to `out`.
-void execute(Store& store, const KvCall& call, std::string_view value, bool keep_alive, int64_t now_ms,
-             std::string& out);
+// read_only (WAL latched): writes are answered 503 and not applied.
+Mutation execute(Store& store, const KvCall& call, std::string_view value, bool keep_alive, int64_t now_ms,
+                 bool read_only, std::string& out);
 
 }  // namespace kvx::http
