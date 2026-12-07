@@ -67,10 +67,10 @@ Everything below is reproducible with the commands shown; raw outputs are commit
 ### Crash consistency (`kill -9`)
 ```bash
 for M in always everysec none; do python3 tests/crash_harness.py build/release/kvx --kills 500 --mode $M | tee bench/results/crash_$M.txt; done
-python3 tests/crash_harness.py build/release/kvx --kills 200 --mode always --value-max 250000 | tee bench/results/crash_always_big.txt   # provokes real torn tails
+python3 tests/crash_harness.py build/release/kvx --kills 100 --mode always --value-max 250000 --log-dir ~/kvx-crash-big | tee bench/results/crash_always_big.txt   # provokes real torn tails
 ```
 Per-key single-writer clients; after each of the N kills every key must equal its last acknowledged write or the one in-flight write. SIGKILL kills the process, not the machine:
-this validates write-ahead ordering, replay and torn-tail handling, not `fdatasync` itself.
+this validates write-ahead ordering, replay and torn-tail handling, not `fdatasync` itself. The WAL is never compacted, so the large-value run writes about 25 MB per kill: give it a real disk (`--log-dir`), not a RAM-backed `/tmp`.
 
 | mode | kills | keys verified | in-flight applied / lost | torn tails recovered | **lost acknowledged writes** |
 |---|---|---|---|---|---|

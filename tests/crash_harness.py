@@ -18,7 +18,7 @@ state then becomes the new baseline for that key (it is what the log really cont
 Caveat: kill -9 kills the process, not the machine, so page-cache contents survive; this proves
 the write-ahead and recovery logic (torn tails, replay, ordering), not fdatasync itself.
 """
-import argparse, os, random, re, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("bin")
@@ -37,7 +37,9 @@ rng = random.Random(A.seed)
 log_dir = A.log_dir or tempfile.mkdtemp(prefix="kvx_crash_")
 data_dir = os.path.join(log_dir, "data")
 os.makedirs(log_dir, exist_ok=True)
-print(f"seed={A.seed} mode={A.mode} log_dir={log_dir}", flush=True)
+free_gb = shutil.disk_usage(log_dir).f_bavail / 1e9 if hasattr(shutil.disk_usage(log_dir), "f_bavail") else shutil.disk_usage(log_dir).free / 1e9
+print(f"seed={A.seed} mode={A.mode} log_dir={log_dir} free={free_gb:.1f}GB", flush=True)
+if A.value_max >= 10000: print(f"note: the WAL is never compacted; large values grow it by roughly {A.value_max // 10000} MB per kill", flush=True)
 
 def value(c, k, n): return f"c{c}k{k}n{n}:" + "x" * ((n * 37) % A.value_max)
 def state(c, k, n): return None if n == 0 or n % 5 == 0 else value(c, k, n)
@@ -98,6 +100,8 @@ def verify(port):
         stats["verified_keys"] += 1
     s.close()
 
+bad = []
+
 def client(c, port, stop):
     try:
         s = socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -110,7 +114,9 @@ def client(c, port, stop):
             key.seq = key.pending = n
             if n % 5 == 0: st, _ = http(s, "DELETE", f"/kv/c{c}k{k}")
             else: st, _ = http(s, "PUT", f"/kv/c{c}k{k}", value(c, k, n).encode())
-            if st not in (200, 201, 204, 404): raise RuntimeError(f"unacknowledged status {st}")
+            if st not in (200, 201, 204, 404):
+                bad.append(st)   # e.g. 503: a shard latched read-only (disk full?); main() stops the run with the server log
+                return
             key.acked, key.pending = n, 0
             os.write(logs[c], f"A {k} {n}\n".encode())
     except (ConnectionError, OSError):
@@ -132,6 +138,10 @@ for i in range(A.kills + 1):
     stats["kills"] += 1
     stop.set()
     for t in ts: t.join()
+    if bad:
+        tail = open(os.path.join(log_dir, "server.log"), errors="replace").read().splitlines()[-5:]
+        sys.exit(f"server answered a write with status {bad[0]} (not acknowledged). Last server.log lines:\n" + "\n".join(tail) +
+                 f"\nIf this says 'No space left on device', point --log-dir at a bigger disk (it is {log_dir}).")
     if stats["kills"] % 50 == 0:
         print(f"  {stats['kills']} kills, {stats['violations']} violations, {sum(k.seq for k in keys.values())} ops issued", flush=True)
 
