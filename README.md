@@ -26,7 +26,6 @@ cmake --preset release && cmake --build --preset release
 ctest --preset release     # unit (parser, store, WAL), shard stress, functional x2 (1 and 3 I/O threads), 25-kill crash smoke
 cmake --preset asan && cmake --build --preset asan && ctest --preset asan     # ASan + UBSan
 cmake --preset tsan && cmake --build --preset tsan && ctest --preset tsan     # ThreadSanitizer
-scripts/loc.sh             # enforces the source-size budget (uses tokei or cloc when installed)
 ```
 Needs a C++20 compiler (developed with GCC), CMake >= 3.21, Ninja, Python 3 (tests), Linux.
 
