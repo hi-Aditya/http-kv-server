@@ -1,7 +1,9 @@
 // Closed-loop HTTP load generator for KVX: T threads x C connections each, one request in flight
 // per connection, epoll inside each thread. Prints one CSV row (see header line).
 //   loadgen <port> <threads> <conns/thread> <seconds> <keys> <value_bytes> <read_pct> [warmup_s=1]
-// Keys are preloaded with PUTs first. Latency is send->full response, in microseconds.
+// Keys are preloaded with PUTs first (32 parallel connections; not part of the measurement).
+// Latency is send->full response, in microseconds. If the server exposes kvx_wal_* counters, the
+// last four CSV columns are their increase over the measured window only (warm-up end -> end).
 // Caveat: closed-loop latency omits coordinated omission; compare configurations, not absolutes.
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -40,6 +42,25 @@ static int dial(uint16_t port) {
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0) { std::perror("connect"); std::exit(1); }
   return fd;
+}
+
+struct Wal { uint64_t commits = 0, records = 0, fsyncs = 0, fsync_ns = 0; };
+
+// One /metrics scrape (Connection: close). Counters the server does not export read as 0.
+static Wal scrape(uint16_t port) {
+  const int fd = dial(port);
+  const char req[] = "GET /metrics HTTP/1.1\r\nHost: l\r\nConnection: close\r\n\r\n";
+  if (send(fd, req, sizeof req - 1, MSG_NOSIGNAL) < 0) std::perror("scrape");
+  std::string in;
+  char buf[4096];
+  for (ssize_t n; (n = recv(fd, buf, sizeof buf, 0)) > 0;) in.append(buf, static_cast<size_t>(n));
+  close(fd);
+  auto field = [&](const char* name) -> uint64_t {
+    const size_t p = in.find(std::string("\n") + name + " ");
+    return p == std::string::npos ? 0 : std::strtoull(in.c_str() + p + std::strlen(name) + 2, nullptr, 10);
+  };
+  return {field("kvx_wal_commits_total"), field("kvx_wal_records_total"), field("kvx_wal_fsyncs_total"),
+          field("kvx_wal_fsync_nanoseconds_total")};
 }
 
 static std::string make_req(bool put, size_t key, const std::string& val) {
@@ -126,30 +147,42 @@ int main(int argc, char** argv) {
         argc > 8 ? std::atoi(argv[8]) : 1, std::strtoull(argv[5], nullptr, 10), std::strtoull(argv[6], nullptr, 10),
         std::atoi(argv[7])};
   if (c.threads < 1 || c.conns < 1 || c.secs <= c.warm || c.keys == 0 || c.read_pct < 0 || c.read_pct > 100) return 2;
-  {  // preload every key so GETs hit
-    int fd = dial(c.port);
+  {  // preload every key so GETs hit: kPre parallel connections, key k handled by connection k % kPre
+    constexpr size_t kPre = 32;
     const std::string val(c.vbytes, 'v');
-    std::string in;
-    char buf[4096];
-    for (size_t k = 0; k < c.keys; ++k) {
-      const std::string r = make_req(true, k, val);
-      if (send(fd, r.data(), r.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(r.size())) { std::perror("preload"); return 1; }
-      int st = 0;
-      while (!(st = take_response(in))) {
-        ssize_t n = recv(fd, buf, sizeof buf, 0);
-        if (n <= 0) { std::fputs("preload: connection lost\n", stderr); return 1; }
-        in.append(buf, static_cast<size_t>(n));
-      }
-      if (st != 201 && st != 200) { std::fprintf(stderr, "preload: status %d (is --mem-mb large enough?)\n", st); return 1; }
-    }
-    close(fd);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> pre;
+    for (size_t t = 0; t < kPre; ++t)
+      pre.emplace_back([&, t] {
+        const int fd = dial(c.port);
+        std::string in;
+        char buf[4096];
+        for (size_t k = t; k < c.keys && ok.load(); k += kPre) {
+          const std::string r = make_req(true, k, val);
+          int st = 0;
+          if (send(fd, r.data(), r.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(r.size())) { std::perror("preload"); ok = false; break; }
+          while (!(st = take_response(in))) {
+            const ssize_t n = recv(fd, buf, sizeof buf, 0);
+            if (n <= 0) { std::fputs("preload: connection lost\n", stderr); ok = false; break; }
+            in.append(buf, static_cast<size_t>(n));
+          }
+          if (st != 0 && st != 201 && st != 200) { std::fprintf(stderr, "preload: status %d (is --mem-mb large enough?)\n", st); ok = false; }
+          if (st == 0) break;
+        }
+        close(fd);
+      });
+    for (auto& t : pre) t.join();
+    if (!ok.load()) return 1;
   }
   std::atomic<bool> go{false}, stop{false};
   std::vector<Result> res(static_cast<size_t>(c.threads));
   std::vector<std::thread> ts;
   for (int i = 0; i < c.threads; ++i) ts.emplace_back(worker, std::cref(c), i, std::ref(go), std::ref(stop), std::ref(res[static_cast<size_t>(i)]));
   go = true;
-  std::this_thread::sleep_for(std::chrono::seconds(c.secs));
+  std::this_thread::sleep_for(std::chrono::seconds(c.warm));
+  const Wal w0 = scrape(c.port);
+  std::this_thread::sleep_for(std::chrono::seconds(c.secs - c.warm));
+  const Wal w1 = scrape(c.port);
   stop = true;
   for (auto& t : ts) t.join();
   std::vector<uint32_t> all;
@@ -157,9 +190,11 @@ int main(int argc, char** argv) {
   for (auto& r : res) { all.insert(all.end(), r.lat.begin(), r.lat.end()); ops += r.ops; errs += r.errors; }
   std::sort(all.begin(), all.end());
   auto pct = [&](double p) { return all.empty() ? 0u : all[std::min(all.size() - 1, static_cast<size_t>(p * static_cast<double>(all.size())))]; };
-  std::puts("threads,conns,keys,value_bytes,read_pct,secs,ops_per_s,p50_us,p99_us,p999_us,max_us,errors");
-  std::printf("%d,%d,%zu,%zu,%d,%d,%.0f,%u,%u,%u,%u,%lu\n", c.threads, c.threads * c.conns, c.keys, c.vbytes, c.read_pct,
+  std::puts("threads,conns,keys,value_bytes,read_pct,secs,ops_per_s,p50_us,p99_us,p999_us,max_us,errors,wal_commits,wal_records,wal_fsyncs,wal_fsync_ns");
+  std::printf("%d,%d,%zu,%zu,%d,%d,%.0f,%u,%u,%u,%u,%lu,%lu,%lu,%lu,%lu\n", c.threads, c.threads * c.conns, c.keys, c.vbytes, c.read_pct,
               c.secs - c.warm, static_cast<double>(ops) / (c.secs - c.warm), pct(0.50), pct(0.99), pct(0.999),
-              all.empty() ? 0u : all.back(), static_cast<unsigned long>(errs));
+              all.empty() ? 0u : all.back(), static_cast<unsigned long>(errs),
+              static_cast<unsigned long>(w1.commits - w0.commits), static_cast<unsigned long>(w1.records - w0.records),
+              static_cast<unsigned long>(w1.fsyncs - w0.fsyncs), static_cast<unsigned long>(w1.fsync_ns - w0.fsync_ns));
   return errs ? 1 : 0;
 }

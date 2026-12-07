@@ -85,8 +85,8 @@ cmake --preset release && cmake --build --preset release
 bench/run_all.sh /path/on/the/disk/you/care/about     # ~5 min; SRV_CPUS=0-3 CLI_CPUS=4-7 by default; writes bench/results/*
 taskset -c 2 build/release/bench_store 1000000 64 5 | tee bench/results/store.csv    # store vs std::unordered_map
 ```
-Closed-loop load: 4 client threads x 32 connections, one request in flight per connection, uniform keys, 64 B values unless stated, 2 s warm-up discarded.
-Latency is send-to-last-byte at the client; closed loops understate tail latency under overload, so compare rows, not absolutes. Machine: `bench/results/env.txt`.
+Closed-loop load: 4 client threads x 32 connections, one request in flight per connection, uniform keys (100,000; the 16 KiB rows use 20,000), 64 B values unless stated; every key is preloaded first, then 2 s warm-up (discarded) and 10 s measured.
+Latency is send-to-last-byte at the client; closed loops understate tail latency under overload, so compare rows, not absolutes. Machine: `bench/results/env.txt`. The `wal_*` columns of `matrix.csv` are server-side counters over the measured window only (preload excluded); table C's batch size is `wal_records / wal_commits` and mean fsync is `wal_fsync_ns / wal_fsyncs`. Repeat a run into another directory with `OUT=bench/results/run2 bench/run_all.sh ...` and report medians.
 
 | A. shards (4 I/O threads, no WAL, 90% reads) | ops/s | p50 µs | p99 µs | p99.9 µs |
 |---|---|---|---|---|
@@ -105,19 +105,23 @@ Latency is send-to-last-byte at the client; closed loops understate tail latency
 | `always --max-batch 1` (per-request fsync) | … | … | 1 | … |
 | **group-commit gain Z = always / always --max-batch 1** | **…×** | | | |
 
+| C2. shards under `always` (2 I/O threads, writes only) | ops/s | p99 µs | records/commit |
+|---|---|---|---|
+| 1 / 2 / 4 / 8 shards | … | … | … |
+
 | D. value size / E. read share (4 shards, 2 I/O, no WAL) | ops/s | p99 µs |
 |---|---|---|
 | 64 B / 1 KiB / 16 KiB values (90% reads) | … | … |
 | 100% / 50% / 0% reads (64 B) | … | … |
 
-| F. vs Redis (SET, 128 clients, 64 B, same disk) | ops/s | p99 |
+| F. vs Redis/Valkey (SET, 128 clients, 64 B, same disk) | ops/s | p99 |
 |---|---|---|
 | KVX `always`, 1 shard + 1 I/O thread | … | … |
-| Redis `appendfsync always` | … | … |
+| Redis/Valkey `appendfsync always` | … | … |
 | KVX `everysec`, 1 shard + 1 I/O thread | … | … |
-| Redis `appendfsync everysec` | … | … |
+| Redis/Valkey `appendfsync everysec` | … | … |
 
-Caveats for F: Redis is measured with `redis-benchmark` over RESP and KVX with its own HTTP load generator, so client and protocol costs differ; Redis executes commands on one thread, hence the
+Caveats for F: the Redis-compatible server (name and version in `redis.csv`) is measured with its own `*-benchmark` over RESP and KVX with its own HTTP load generator, so client and protocol costs differ; Redis executes commands on one thread, hence the
 1-shard/1-I/O-thread KVX rows (KVX uses one more thread for I/O); both run on the same cores and disk. Treat it as a sanity comparison, not a ranking.
 
 ## Layout
