@@ -213,7 +213,7 @@ static std::string body(const std::string& r) { return r.substr(r.find("\r\n\r\n
 static ShardSet::Options shard_opts(const fs::path& wal_path) {
   ShardSet::Options o;
   o.shards = 1; o.io_threads = 1; o.req_slots = 8; o.done_slots = 8; o.mem_limit = 16u << 20; o.seed = 5;
-  o.data_dir = wal_path.parent_path().string(); o.wal_paths = {wal_path.string()};
+  o.data_dir = wal_path.parent_path().string();
   return o;
 }
 static int fail_sync(int) { errno = EIO; return -1; }

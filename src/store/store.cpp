@@ -209,6 +209,12 @@ size_t Store::sweep(int64_t now, size_t max_buckets) {
   return removed;
 }
 
+void Store::for_each(int64_t now, const std::function<void(std::string_view, std::string_view, int64_t)>& f) const {
+  for (size_t i = 0; i < nbuckets_; ++i)
+    for (const Entry* e = buckets_[i]; e; e = e->next)
+      if (!e->expired(now)) f({e->key(), e->klen}, {e->key() + e->klen, e->vlen}, e->expire);
+}
+
 Store::Stats Store::stats() const { return {count_, nbuckets_, used_, limit_, evictions_, expired_}; }
 
 bool Store::check(size_t* max_chain) const {

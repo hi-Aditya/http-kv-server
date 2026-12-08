@@ -25,6 +25,7 @@ struct ServerOptions {
   uint64_t seed = 0;        // random per run unless data_dir is set (then META decides)
   std::string data_dir;     // empty = no persistence
   wal::Durability durability = wal::Durability::Always;
+  size_t snapshot_kb = 65536;  // compact a shard's log once it reaches this size (or its last snapshot's size, if larger); 0 = never
 };
 
 // Owns the shards and the I/O threads. Shutdown order matters and is fixed here: stop the I/O

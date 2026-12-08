@@ -18,10 +18,15 @@ enum class Durability {
   None,      // write(2) per batch, fdatasync only at clean shutdown
 };
 
+// Thrown by the crash hook below: tests use it to stop the snapshot protocol dead at a given step.
+struct SimulatedCrash {};
+
 // Replaceable syscalls so tests can inject failures (production never touches these).
 struct Hooks {
   int (*sync)(int) = ::fdatasync;
   ssize_t (*write)(int, const void*, size_t) = ::write;
+  int (*dir_sync)(int) = ::fsync;  // directory fsyncs of the snapshot protocol
+  int crash_step = 0;              // != 0: throw SimulatedCrash right after that step of ShardLog::compact
 };
 inline Hooks g_hooks;
 
@@ -60,6 +65,9 @@ class Wal {
   void final_sync();  // clean shutdown: sync whatever is unsynced, any mode
 
   bool latched() const { return latched_; }
+  uint64_t size() const { return good_size_; }  // bytes of valid log in the file
+  void fail(const char* what, int err) { latch(what, err); }  // an outside step that this log's durability depends on failed
+  void inherit(const Wal& o) { st_ = o.st_; last_sync_ms_ = o.last_sync_ms_; }  // keep cumulative counters across a log switch
   const Stats& stats() const { return st_; }
   const RecoveryInfo& recovery() const { return rec_; }
 

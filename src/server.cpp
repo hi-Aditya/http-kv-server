@@ -19,7 +19,7 @@ ShardSet::Options shard_options(const ServerOptions& o, size_t conns_per_io, con
   if (dir) {
     s.data_dir = o.data_dir;
     s.durability = o.durability;
-    for (size_t i = 0; i < o.shards; ++i) s.wal_paths.push_back(dir->wal_path(i));
+    s.snapshot_bytes = static_cast<uint64_t>(o.snapshot_kb) * 1024;
   }
   return s;
 }

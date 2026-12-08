@@ -25,6 +25,7 @@ add_library(kvx_core STATIC
   src/shard/shard.cpp
   src/persist/wal.cpp
   src/persist/data_dir.cpp
+  src/persist/shard_log.cpp
   src/server.cpp
   src/net/event_loop.cpp)
 target_include_directories(kvx_core PUBLIC src)
@@ -46,6 +47,10 @@ target_link_libraries(test_wal PRIVATE kvx_core)
 add_test(NAME wal_unit COMMAND test_wal)
 set_tests_properties(wal_unit PROPERTIES TIMEOUT 300)
 
+add_executable(test_snapshot tests/test_snapshot.cpp)
+target_link_libraries(test_snapshot PRIVATE kvx_core)
+add_test(NAME snapshot_unit COMMAND test_snapshot)
+
 add_executable(test_shards tests/test_shards.cpp)
 target_link_libraries(test_shards PRIVATE kvx_core)
 add_test(NAME shard_stress COMMAND test_shards)
@@ -62,6 +67,9 @@ set_tests_properties(functional PROPERTIES TIMEOUT 900)
 add_test(NAME crash_smoke
   COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/crash_harness.py $<TARGET_FILE:kvx> --kills 25 --max-run 0.2)
 set_tests_properties(crash_smoke PROPERTIES TIMEOUT 600)
+add_test(NAME crash_smoke_snap
+  COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/crash_harness.py $<TARGET_FILE:kvx> --kills 25 --max-run 0.3 --snapshot-kb 8)
+set_tests_properties(crash_smoke_snap PROPERTIES TIMEOUT 600)
 add_test(NAME functional_mt
   COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/functional.py $<TARGET_FILE:kvx>)
 set_tests_properties(functional_mt PROPERTIES TIMEOUT 900 ENVIRONMENT "KVX_ARGS=--shards 4 --io-threads 3")

@@ -51,7 +51,7 @@ Chained hash table with intrusive 32-byte entry headers [`store/store.cpp`]; no 
 
 ## 4. Durability contract
 
-Persistence is enabled with `--data-dir`. Each shard appends to `shard-<i>.wal`; there is no global log, LSN or WAL thread. A record is `len | crc32c | type | body`
+Persistence is enabled with `--data-dir`. Each shard appends to its own log file; there is no global log, LSN or WAL thread. A record is `len | crc32c | type | body`
 (CRC covers the length bytes); only state changes are logged (stored PUTs with absolute expiry, DELETEs of live keys). Evictions and expiries are derived state and are not logged.
 
 | `--durability` | A write is acknowledged when | `fdatasync` |
@@ -70,6 +70,11 @@ evicted or expire later; the contract is "replayed", not "resident forever".
 Replay treats an already-expired PUT as a DELETE. `META` (magic, shard count, hash seed, CRC) pins the placement function: a different `--shards`, or WAL files without META, are refused (no resharding).
 `LOCK` is `flock`ed so two servers cannot share a directory.
 
+**Snapshots and compaction.** Per shard the state is `snapshot(g) + replay(log(g))`. Files: `shard-<i>.wal` (generation 0, the name used before snapshots), `shard-<i>.<g>.wal`, `shard-<i>.snap` (header: magic, generation, entry count, CRC; then PUT records with absolute expiry), `shard-<i>.snap.tmp`.
+When the log reaches `max(--snapshot-kb, last snapshot size)` (so recovery reads at most about 2x the snapshot), the shard, between batches and with all replies already released, runs: (1) write `snap.tmp`, fsync; (2) create the empty `log(g+1)`, fsync the directory; (3) rename `snap.tmp` to `snap`, fsync the directory, **the commit point**; (4) delete `log(g)`, fsync the directory.
+A crash before (3) recovers generation g and deletes the temp file and the empty orphan log; after (3) it recovers g+1 and deletes the stale `log(g)`. Recovery decides every refusal before it modifies anything: a snapshot is written whole and renamed only after its fsync, so it is never "torn", and any damage to it (header, record, count, trailing bytes), a missing log for the snapshot's generation, or a non-empty log of a newer generation makes the server refuse to start.
+Only live entries are written (expired ones are skipped); eviction and expiry semantics are unchanged.
+
 **Failure latch.** A failed `write` or `fdatasync` latches that shard read-only for the life of the process: the batch's writes are answered 503, later writes are refused without being applied, reads keep working, and the fsync is never retried
 (a failed fsync may have dropped the dirty pages, so a retry could "succeed" without the data on disk). The failed batch stays applied in memory but is never acknowledged; restart to recover.
 
@@ -81,7 +86,9 @@ Replay treats an already-expired PUT as a DELETE. `META` (magic, shard count, ha
 | Power loss | `always`: as above. `everysec`/`none`: the unsynced tail is lost; recovery truncates the incomplete tail. |
 | Disk full / EIO on `write` | Partial batch truncated away, shard latched, writes 503. |
 | `fdatasync` fails | Shard latched, batch 503, no retry. |
-| Corrupt WAL (not the tail); wrong `--shards`; bad or missing META; second server on the dir | Refuse to start, naming file and offset; nothing modified. |
+| Snapshot write fails (disk full, EIO) | Temp file removed, shard keeps its old log and stays writable; retried after the log grows by another threshold. |
+| Directory fsync fails after the snapshot rename | Which generation survives power loss is unknown: shard latched read-only (like a failed `fdatasync`). |
+| Corrupt WAL (not the tail) or any damage to a snapshot; wrong `--shards`; bad or missing META; second server on the dir | Refuse to start, naming file and offset; nothing modified. |
 | Slow or stalled reader | Reads pause at 256 KiB unsent output; idle timeout reclaims the connection; other connections unaffected. |
 | Wall-clock jump | Backward: expiry delayed; forward: keys expire early. Sweep cadence uses the monotonic clock. |
 
@@ -91,7 +98,7 @@ Replay treats an already-expired PUT as a DELETE. `META` (magic, shard count, ha
 * **Hot keys do not scale across shards**: a key is one shard. Pipelining on one connection does not parallelise either, because a connection has one request in flight.
 * **Level-triggered epoll**, because backpressure is implemented by toggling `EPOLLIN`; edge-triggered would need per-socket "unread data" bookkeeping.
 * **HTTP/1.1** costs throughput versus a binary protocol; chosen for debuggability (`curl`).
-* **No compaction**: the WAL grows without bound (snapshots were scoped out of the core). Recovery time grows with log size; shards recover one after another.
+* **Compaction is stop-the-world per shard**: while a shard writes its snapshot it serves nothing, so the pause is proportional to its live data (about its memory share at worst). Other shards continue. Not yet benchmarked.
 * **`--max-conns` is per I/O thread**; `SO_REUSEPORT` hashing decides placement, so one thread can reject while another has room. A latched shard's reads may observe its failed batch until restart.
 * **A corrupted length field** in a middle record that points past EOF is indistinguishable from a torn tail; recovery truncates there and logs the byte count.
 * **Per-shard WALs share one device.** Measured (README, C2): with all shards fsyncing to one NVMe/ext4 file system, more shards give smaller batches and slower fsyncs, so durable write throughput is highest with one shard. Independent logs remove software coordination, not the device.

@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <span>
@@ -24,6 +25,7 @@ struct Metrics {
 struct ShardSnapshot {
   uint64_t keys = 0, mem_used = 0, mem_limit = 0, evictions = 0, expired = 0, requests = 0, queue_depth = 0;
   uint64_t wal_commits = 0, wal_records = 0, wal_bytes = 0, wal_syncs = 0, wal_sync_ns = 0, read_only = 0;
+  uint64_t wal_size = 0, snapshots = 0, snapshot_failures = 0, snapshot_ns = 0, snapshot_last_ns = 0, snapshot_last_bytes = 0;
 };
 
 inline void render_metrics(std::string& out, std::span<const Metrics> io, std::span<const ShardSnapshot> sh) {
@@ -51,6 +53,14 @@ inline void render_metrics(std::string& out, std::span<const Metrics> io, std::s
   line("kvx_wal_fsyncs_total", "counter", sum_sh(&ShardSnapshot::wal_syncs));
   line("kvx_wal_fsync_nanoseconds_total", "counter", sum_sh(&ShardSnapshot::wal_sync_ns));  // / fsyncs = mean fsync time
   line("kvx_shards_read_only", "gauge", sum_sh(&ShardSnapshot::read_only));
+  line("kvx_wal_size_bytes", "gauge", sum_sh(&ShardSnapshot::wal_size));  // current logs: bounded by compaction
+  line("kvx_snapshots_total", "counter", sum_sh(&ShardSnapshot::snapshots));
+  line("kvx_snapshot_failures_total", "counter", sum_sh(&ShardSnapshot::snapshot_failures));
+  line("kvx_snapshot_nanoseconds_total", "counter", sum_sh(&ShardSnapshot::snapshot_ns));  // time shards were paused
+  uint64_t longest = 0;
+  for (const ShardSnapshot& s : sh) longest = std::max(longest, s.snapshot_last_ns);
+  line("kvx_snapshot_last_nanoseconds_max", "gauge", longest);  // longest most-recent pause of any shard
+  line("kvx_snapshot_last_bytes", "gauge", sum_sh(&ShardSnapshot::snapshot_last_bytes));
   out += "# TYPE kvx_shard_requests_total counter\n# TYPE kvx_shard_queue_depth gauge\n";
   for (size_t i = 0; i < sh.size(); ++i) {
     const std::string l = "{shard=\"" + std::to_string(i) + "\"} ";

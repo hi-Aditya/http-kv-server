@@ -16,7 +16,7 @@ No dependencies beyond the C++ standard library and Linux.
                  │ batch:  apply ─▶ append to WAL ─▶ write (+fdatasync) ─▶ release replies │
                  └───────────────────────────────┬──────────────────────────────────────┘
                                                  ▼
-                               <data-dir>/shard-s.wal      META (shards, seed) · LOCK
+                               <data-dir>/shard-s.snap + .g.wal   META · LOCK
 ```
 Design rationale, durability contract and failure modes: [`DESIGN.md`](DESIGN.md). One-paragraph decision records: [`DECISIONS.md`](DECISIONS.md).
 
@@ -45,8 +45,9 @@ curl localhost:8080/health ; curl localhost:8080/metrics             # Prometheu
 | `--mem-mb N` | 256 | hard cap for entries + bucket arrays, split evenly across shards |
 | `--max-conns N`, `--idle-ms N` | 4096, 60000 | connection cap (503 beyond it), idle-connection timeout |
 | `--ring-slots N` | max conns per I/O thread | request-ring size; smaller values shed load with 503 sooner |
-| `--data-dir DIR` | (none: in-memory only) | enables the WAL; creates `META`, `LOCK`, `shard-<i>.wal` |
+| `--data-dir DIR` | (none: in-memory only) | enables persistence; creates `META`, `LOCK`, and per shard `shard-<i>.snap` + `shard-<i>.<gen>.wal` |
 | `--durability MODE` | `always` | `always`, `everysec` or `none` (below) |
+| `--snapshot-kb N` | 65536 | compact a shard (snapshot + fresh log) once its log reaches max(N KiB, size of its last snapshot); `0` = never |
 | `--max-batch N` | unlimited | requests per group commit; `1` = per-request fsync (benchmark baseline) |
 
 Keys: percent-decoded, 1-256 bytes. Values: up to 1 MiB (413 if larger than a shard's memory share). Chunked requests: 501. When the cap is reached, older entries are evicted (CLOCK).
@@ -59,7 +60,7 @@ Keys: percent-decoded, 1-256 bytes. Values: up to 1 MiB (413 if larger than a sh
 | `none` | in the OS page cache | only at clean shutdown |
 
 A *process* crash loses no acknowledged write in any mode; power loss can lose the unsynced tail in `everysec`/`none`. Recovery truncates and logs a torn tail
-and refuses to start on any other damage; after a `write`/`fdatasync` failure the shard answers writes 503 until restart; a different `--shards` on an existing directory is refused.
+and refuses to start on any other damage (a damaged snapshot is never skipped); after a `write`/`fdatasync` failure the shard answers writes 503 until restart; a different `--shards` on an existing directory is refused.
 
 ## Evidence
 Everything below is reproducible with the commands shown; raw outputs are committed under `bench/results/`. Benchmark numbers are medians of three full runs (`bench/summarize.py` regenerates every table from the raw files); crash results are from single runs.
@@ -70,7 +71,7 @@ for M in always everysec none; do python3 tests/crash_harness.py build/release/k
 python3 tests/crash_harness.py build/release/kvx --kills 100 --mode always --value-max 250000 --log-dir ~/kvx-crash-big | tee bench/results/crash_always_big.txt   # provokes real torn tails
 ```
 Per-key single-writer clients; after each of the N kills every key must equal its last acknowledged write or the one in-flight write. SIGKILL kills the process, not the machine:
-this validates write-ahead ordering, replay and torn-tail handling, not `fdatasync` itself. The WAL is never compacted, so the large-value run writes about 25 MB per kill: give it a real disk (`--log-dir`), not a RAM-backed `/tmp`.
+this validates write-ahead ordering, replay and torn-tail handling, not `fdatasync` itself. That run does not compact (`--snapshot-kb` defaults to 64 MiB), so it writes about 25 MB per kill: give it a real disk (`--log-dir`), not a RAM-backed `/tmp`.
 
 | mode | kills | keys verified | in-flight applied / lost | torn tails recovered | **lost acknowledged writes** |
 |---|---|---|---|---|---|
@@ -80,6 +81,15 @@ this validates write-ahead ordering, replay and torn-tail handling, not `fdatasy
 | always, large values (up to 250 KB; 100 kills) | 100 | 4,848 | 468 / 332 | 16 | **0** |
 
 The three small-value runs never produced a torn tail; the large-value run did, 16 times, and every one was truncated and logged by recovery. All four runs exited cleanly on SIGTERM.
+
+
+### Snapshots and compaction
+Each shard periodically writes a snapshot of its live entries, starts a fresh log and deletes the old one (DESIGN.md section 4); recovery loads the snapshot and replays the short log, so disk use and restart time are bounded by about twice the live data instead of growing with write history.
+Tested by a deterministic crash at each of the four protocol steps, corruption and leftover-file cases, injected write/fsync failures, and the `kill -9` harness with a tiny threshold so kills land inside compactions:
+```bash
+python3 tests/crash_harness.py build/release/kvx --kills 500 --snapshot-kb 8 --keys 20     # many compactions per run; also try --mode everysec / none
+```
+Measured in the development sandbox (not the benchmark laptop, and not a benchmark): 150 / 100 / 100 kills in `always` / `everysec` / `none` with `--snapshot-kb 8`: 0 violations, with 48 / 41 / 32 restarts that found an interrupted compaction. **Pause time versus data size has not been benchmarked yet**: compaction stops the shard while it writes, so the pause grows with the shard's live data; run it before quoting a number.
 
 ### Benchmarks
 ```bash

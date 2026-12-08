@@ -3,6 +3,7 @@
 #   bench/run_all.sh DATA_ROOT        DATA_ROOT must be on the disk whose fsync you want to measure.
 # Env: OUT (output dir, default bench/results; use a different one per repetition), SRV_CPUS (default 0-3), CLI_CPUS (4-7), SECS (12 per run, first 2 s are warm-up), PORT (7000).
 # The last four columns are WAL counters over the measured window only (see loadgen.cpp).
+# Compaction is off (--snapshot-kb 0) so these rows stay comparable with earlier results; bench/snapshot_pause.sh measures it.
 # Every row is one fresh server process and one loadgen run: closed loop, 4 client threads x 32
 # connections = 128 connections, uniform random keys. Raw output is the deliverable: commit it.
 set -euo pipefail
@@ -19,7 +20,7 @@ run() {
   local sweep=$1 sh=$2 io=$3 dur=$4 mb=$5 val=$6 rd=$7 args=() keys=100000 pid row
   [ "$val" -gt 4096 ] && keys=20000
   if [ "$dur" != off ]; then rm -rf "$DATA/run"; args=(--data-dir "$DATA/run" --durability "$dur"); fi
-  taskset -c "$SRV" $BIN/kvx --port "$PORT" --shards "$sh" --io-threads "$io" --max-batch "$mb" --mem-mb 4096 "${args[@]}" > /dev/null 2> "$OUT/last_server.log" &
+  taskset -c "$SRV" $BIN/kvx --port "$PORT" --shards "$sh" --io-threads "$io" --max-batch "$mb" --mem-mb 4096 --snapshot-kb 0 "${args[@]}" > /dev/null 2> "$OUT/last_server.log" &
   pid=$!
   for _ in $(seq 100); do curl -sf "localhost:$PORT/health" > /dev/null && break; sleep 0.1; done
   row=$(taskset -c "$CLI" $BIN/loadgen "$PORT" 4 32 "$SECS" "$keys" "$val" "$rd" 2 | tail -1) || row="FAILED"

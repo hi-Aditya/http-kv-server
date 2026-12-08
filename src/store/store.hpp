@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string_view>
 
 namespace kvx {
@@ -30,6 +31,9 @@ class Store {
   PutResult put(std::string_view key, std::string_view value, int64_t ttl_ms, int64_t now_ms);
   bool del(std::string_view key, int64_t now_ms);
   size_t sweep(int64_t now_ms, size_t max_buckets);
+  // Visits every live (unexpired) entry once; for snapshots. Leaves CLOCK bits alone. The views are
+  // valid only inside the callback, which must not call back into the store.
+  void for_each(int64_t now_ms, const std::function<void(std::string_view key, std::string_view value, int64_t expire_ms)>& f) const;
 
   Stats stats() const;
   bool has_ttl() const { return ttl_count_ != 0; }

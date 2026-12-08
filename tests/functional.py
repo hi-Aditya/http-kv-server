@@ -378,13 +378,43 @@ def test_group_commit():
     m1 = run("--max-batch", "1")
     check(m1["kvx_wal_commits_total"] == m1["kvx_wal_records_total"] == 64 * 40, "--max-batch 1: one commit (and fsync) per request")
 
+def test_snapshots():
+    import shutil
+    d = tempfile.mkdtemp(prefix="kvx_fn_")
+    args = ["--data-dir", d, "--durability", "always", "--shards", "2", "--snapshot-kb", "16"]
+    srv = Server(*args); s = srv.conn()
+    want = {}
+    for i in range(6000):                       # 50 hot keys overwritten again and again: the log would grow ~600 KB
+        k = f"s{i % 50}"; v = f"v{i}".encode()
+        check_ok = request(s, "PUT", f"/kv/{k}", v)[0] in (200, 201)
+        if not check_ok: check(False, "snapshot test: put failed"); break
+        want[k] = v
+    for i in range(0, 50, 5):
+        request(s, "DELETE", f"/kv/s{i}"); want.pop(f"s{i}")
+    m = metrics(srv)
+    check(m["kvx_snapshots_total"] >= 4 and m["kvx_snapshot_failures_total"] == 0, f"snapshots taken ({m['kvx_snapshots_total']})")
+    total = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if f.endswith((".wal", ".snap")))
+    check(total < 120_000, f"disk use stays bounded by compaction ({total} bytes)")
+    check(len(wal_files(d)) == 2 and not any(f.endswith(".tmp") for f in os.listdir(d)), "one live log per shard, no temp files")
+    s.close(); srv.p.kill(); srv.p.wait()      # kill -9 after compactions
+    srv = Server(*args); s = srv.conn()
+    ok = all(request(s, "GET", f"/kv/s{i}")[2] == want[f"s{i}"] if f"s{i}" in want else request(s, "GET", f"/kv/s{i}")[0] == 404 for i in range(50))
+    check(ok and "recovered generation" in srv.stderr_text(), "state intact after kill -9 across generations")
+    s.close(); srv.stop()
+    snap = next(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".snap"))
+    with open(snap, "r+b") as f:                # a damaged snapshot is never skipped over
+        f.seek(60); b = f.read(1); f.seek(60); f.write(bytes([b[0] ^ 0xFF]))
+    rc, err = start_fails(*args)
+    check(rc != 0 and "snapshot" in err and "refusing" in err, "damaged snapshot refuses to start")
+    shutil.rmtree(d)
+
 def main():
     srv = Server("--idle-ms", "5000")
     for t in (test_semantics, test_protocol, test_1k_connections):
         print("==", t.__name__); t(srv)
     srv.stop()
     for t in (test_ttl, test_mem_limit_small, test_write_flood, test_shard_spread, test_overload, test_conn_cap,
-              test_slow_reader, test_shutdown_under_load, test_persistence, test_group_commit):
+              test_slow_reader, test_shutdown_under_load, test_persistence, test_snapshots, test_group_commit):
         print("==", t.__name__); t()
     print("FAILED" if failures else "all functional tests passed")
     sys.exit(1 if failures else 0)

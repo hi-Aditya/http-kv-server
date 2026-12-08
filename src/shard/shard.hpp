@@ -39,12 +39,12 @@ class ShardSet {
     size_t mem_limit = 256u << 20;  // total; split evenly across shards
     uint64_t seed = 0;
     size_t max_batch = SIZE_MAX;  // cap on requests per group commit; 1 = per-request fsync (the baseline for measuring group commit)
-    std::string data_dir;  // empty = in-memory only; else shard i logs to <data_dir>/shard-i.wal
+    std::string data_dir;  // empty = in-memory only; else shard i persists in <data_dir>/shard-i.* (see shard_log.hpp)
     wal::Durability durability = wal::Durability::Always;
-    std::vector<std::string> wal_paths;  // filled by the caller when data_dir is set (one per shard)
+    uint64_t snapshot_bytes = 64u << 20;  // compact a shard once its log reaches max(this, its last snapshot size); 0 = never
   };
 
-  // Recovers every shard's WAL before returning. Throws std::invalid_argument / std::bad_alloc,
+  // Recovers every shard (snapshot + log) before returning. Throws std::invalid_argument / std::bad_alloc,
   // std::runtime_error (corrupt WAL: refuse to start) or std::system_error.
   explicit ShardSet(const Options& opt);
   ~ShardSet();

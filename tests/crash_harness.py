@@ -31,6 +31,7 @@ ap.add_argument("--io-threads", type=int, default=2)
 ap.add_argument("--value-max", type=int, default=300, help="values are padded by up to this many bytes (large => multi-page writes that SIGKILL can tear)")
 ap.add_argument("--max-run", type=float, default=0.35, help="max seconds of load before each kill")
 ap.add_argument("--seed", type=int, default=int(time.time()))
+ap.add_argument("--snapshot-kb", type=int, default=0, help="compact a shard when its log reaches this size (0 = never); small values make kills land inside compactions")
 ap.add_argument("--log-dir", default=None)
 A = ap.parse_args()
 rng = random.Random(A.seed)
@@ -39,7 +40,7 @@ data_dir = os.path.join(log_dir, "data")
 os.makedirs(log_dir, exist_ok=True)
 free_gb = shutil.disk_usage(log_dir).f_bavail / 1e9 if hasattr(shutil.disk_usage(log_dir), "f_bavail") else shutil.disk_usage(log_dir).free / 1e9
 print(f"seed={A.seed} mode={A.mode} log_dir={log_dir} free={free_gb:.1f}GB", flush=True)
-if A.value_max >= 10000: print(f"note: the WAL is never compacted; large values grow it by roughly {A.value_max // 10000} MB per kill", flush=True)
+if A.value_max >= 10000 and not A.snapshot_kb: print(f"note: the WAL is never compacted; large values grow it by roughly {A.value_max // 10000} MB per kill", flush=True)
 
 def value(c, k, n): return f"c{c}k{k}n{n}:" + "x" * ((n * 37) % A.value_max)
 def state(c, k, n): return None if n == 0 or n % 5 == 0 else value(c, k, n)
@@ -71,6 +72,7 @@ def http(sock, method, path, body=b""):
 
 def start_server():
     cmd = [A.bin, "--port", "0", "--data-dir", data_dir, "--durability", A.mode, "--shards", str(A.shards), "--io-threads", str(A.io_threads)]
+    if A.snapshot_kb: cmd += ["--snapshot-kb", str(A.snapshot_kb)]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=server_log, text=True)
     line = p.stdout.readline()
     m = re.match(r"listening \S+:(\d+)", line)
@@ -79,7 +81,7 @@ def start_server():
         sys.exit(f"server failed to start (rc={p.returncode}); see {log_dir}/server.log")
     return p, int(m.group(1))
 
-stats = dict(kills=0, verified_keys=0, inflight_applied=0, inflight_lost=0, issued_ops=0, torn_tail_recoveries=0, violations=0)
+stats = dict(kills=0, verified_keys=0, inflight_applied=0, inflight_lost=0, issued_ops=0, torn_tail_recoveries=0, interrupted_compactions=0, violations=0)
 
 def verify(port):
     s = socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -127,6 +129,7 @@ for i in range(A.kills + 1):
     server_log.flush()
     text = open(os.path.join(log_dir, "server.log"), errors="replace").read()
     stats["torn_tail_recoveries"] = text.count("torn tail")
+    stats["interrupted_compactions"] = text.count("leftovers of an interrupted compaction")
     verify(port)
     if i == A.kills: break
     stop = threading.Event()

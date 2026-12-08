@@ -35,7 +35,8 @@ bool parse_num(const char* s, T& out) {
 int usage() {
   std::fputs("usage: kvx [--bind IPV4] [--port N] [--max-conns N] [--idle-ms N] [--mem-mb N]\n"
              "           [--shards N] [--io-threads N] [--ring-slots N]\n"
-             "           [--data-dir DIR] [--durability always|everysec|none] [--max-batch N]\n", stderr);
+             "           [--data-dir DIR] [--durability always|everysec|none] [--max-batch N]\n"
+             "           [--snapshot-kb N]\n", stderr);
   return 2;
 }
 
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
     else if (k == "--io-threads") ok = parse_num(argv[i + 1], opt.io_threads) && opt.io_threads >= 1 && opt.io_threads <= kMaxIo;
     else if (k == "--ring-slots") ok = parse_num(argv[i + 1], opt.ring_slots) && opt.ring_slots >= 2;
     else if (k == "--max-batch") ok = parse_num(argv[i + 1], opt.max_batch) && opt.max_batch >= 1;
+    else if (k == "--snapshot-kb") ok = parse_num(argv[i + 1], opt.snapshot_kb);
     else if (k == "--data-dir") { opt.data_dir = argv[i + 1]; ok = !opt.data_dir.empty(); }
     else if (k == "--durability") {
       const std::string_view v = argv[i + 1];
