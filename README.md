@@ -89,7 +89,17 @@ Tested by a deterministic crash at each of the four protocol steps, corruption a
 ```bash
 python3 tests/crash_harness.py build/release/kvx --kills 500 --snapshot-kb 8 --keys 20     # many compactions per run; also try --mode everysec / none
 ```
-Measured in the development sandbox (not the benchmark laptop, and not a benchmark): 150 / 100 / 100 kills in `always` / `everysec` / `none` with `--snapshot-kb 8`: 0 violations, with 48 / 41 / 32 restarts that found an interrupted compaction. **Pause time versus data size has not been benchmarked yet**: compaction stops the shard while it writes, so the pause grows with the shard's live data; run it before quoting a number.
+Crash safety, measured in the development sandbox (not a benchmark): 150 / 100 / 100 kills in `always` / `everysec` / `none` with `--snapshot-kb 8`: 0 violations, with 48 / 41 / 32 restarts that found an interrupted compaction.
+
+Pause and restart time, on the benchmark laptop (`bench/snapshot_pause.sh`; raw: `bench/results/snapshot.csv`; **one run, not a median of three**). One shard, `everysec`, 128 B values, write-only, default `--snapshot-kb 65536`; "pause" is the last compaction, during which the shard serves nothing:
+
+| keys held | snapshot size | compactions in the run | pause | restart (load snapshot + replay log) |
+|---|---|---|---|---|
+| 100,000 | 15.9 MB | 6 | 81 ms | 86 ms |
+| 400,000 | 63.9 MB | 6 | 207 ms | 247 ms |
+| 1,600,000 | 256.5 MB | 4 | 848 ms | 566 ms |
+
+The pause is roughly 3-5 ms per MB of snapshot (it includes the `fsync`) and grows with the data, so one shard holding a quarter-gigabyte stalls for most of a second: this is the cost of the stop-the-world design (DECISIONS.md, ADR-15), and with several shards each pauses only for its own share while the others keep serving. Not measured: a pause with more than one shard, the effect on tail latency of requests that arrive during a pause, or a different disk.
 
 ### Benchmarks
 ```bash

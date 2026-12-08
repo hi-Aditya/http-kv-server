@@ -98,7 +98,7 @@ Only live entries are written (expired ones are skipped); eviction and expiry se
 * **Hot keys do not scale across shards**: a key is one shard. Pipelining on one connection does not parallelise either, because a connection has one request in flight.
 * **Level-triggered epoll**, because backpressure is implemented by toggling `EPOLLIN`; edge-triggered would need per-socket "unread data" bookkeeping.
 * **HTTP/1.1** costs throughput versus a binary protocol; chosen for debuggability (`curl`).
-* **Compaction is stop-the-world per shard**: while a shard writes its snapshot it serves nothing, so the pause is proportional to its live data (about its memory share at worst). Other shards continue. Not yet benchmarked.
+* **Compaction is stop-the-world per shard**: while a shard writes its snapshot it serves nothing, so the pause is proportional to its live data (about its memory share at worst). Other shards continue. Measured on one shard (README): 81 ms for a 15.9 MB snapshot, 207 ms for 63.9 MB, 848 ms for 256.5 MB.
 * **`--max-conns` is per I/O thread**; `SO_REUSEPORT` hashing decides placement, so one thread can reject while another has room. A latched shard's reads may observe its failed batch until restart.
 * **A corrupted length field** in a middle record that points past EOF is indistinguishable from a torn tail; recovery truncates there and logs the byte count.
 * **Per-shard WALs share one device.** Measured (README, C2): with all shards fsyncing to one NVMe/ext4 file system, more shards give smaller batches and slower fsyncs, so durable write throughput is highest with one shard. Independent logs remove software coordination, not the device.
