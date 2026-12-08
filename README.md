@@ -62,7 +62,7 @@ A *process* crash loses no acknowledged write in any mode; power loss can lose t
 and refuses to start on any other damage; after a `write`/`fdatasync` failure the shard answers writes 503 until restart; a different `--shards` on an existing directory is refused.
 
 ## Evidence
-Everything below is reproducible with the commands shown; raw outputs are committed under `bench/results/`. **Tables are templates until filled from those files.**
+Everything below is reproducible with the commands shown; raw outputs are committed under `bench/results/`. Benchmark numbers are medians of three full runs (`bench/summarize.py` regenerates every table from the raw files); crash results are from single runs.
 
 ### Crash consistency (`kill -9`)
 ```bash
@@ -74,54 +74,92 @@ this validates write-ahead ordering, replay and torn-tail handling, not `fdatasy
 
 | mode | kills | keys verified | in-flight applied / lost | torn tails recovered | **lost acknowledged writes** |
 |---|---|---|---|---|---|
-| always | … | … | … | … | … |
-| everysec | … | … | … | … | … |
-| none | … | … | … | … | … |
-| always, large values | … | … | … | … | … |
+| always | 500 | 24,048 | 94 / 3,879 | 0 | **0** |
+| everysec | 500 | 24,048 | 103 / 3,861 | 0 | **0** |
+| none | 500 | 24,048 | 117 / 3,857 | 0 | **0** |
+| always, large values (up to 250 KB; 100 kills) | 100 | 4,848 | 468 / 332 | 16 | **0** |
+
+The three small-value runs never produced a torn tail; the large-value run did, 16 times, and every one was truncated and logged by recovery. All four runs exited cleanly on SIGTERM.
 
 ### Benchmarks
 ```bash
 cmake --preset release && cmake --build --preset release
-bench/run_all.sh /path/on/the/disk/you/care/about     # ~5 min; SRV_CPUS=0-3 CLI_CPUS=4-7 by default; writes bench/results/*
+for i in 1 2 3; do OUT=bench/results/run$i bench/run_all.sh /path/on/the/disk/you/care/about; done   # ~8 min per run
+python3 bench/summarize.py     # median-of-runs tables, as below
 taskset -c 2 build/release/bench_store 1000000 64 5 | tee bench/results/store.csv    # store vs std::unordered_map
 ```
 Closed-loop load: 4 client threads x 32 connections, one request in flight per connection, uniform keys (100,000; the 16 KiB rows use 20,000), 64 B values unless stated; every key is preloaded first, then 2 s warm-up (discarded) and 10 s measured.
-Latency is send-to-last-byte at the client; closed loops understate tail latency under overload, so compare rows, not absolutes. Machine: `bench/results/env.txt`. The `wal_*` columns of `matrix.csv` are server-side counters over the measured window only (preload excluded); table C's batch size is `wal_records / wal_commits` and mean fsync is `wal_fsync_ns / wal_fsyncs`. Repeat a run into another directory with `OUT=bench/results/run2 bench/run_all.sh ...` and report medians.
+Latency is send-to-last-byte at the client; closed loops understate tail latency under overload, so compare rows, not absolutes. Machine (`bench/results/run*/env.txt`): AMD Ryzen 5 3450U laptop (4 cores / 8 threads, 2.1 GHz max), NVMe ext4, GCC 16.2.1, Linux 7.3.6. The server is pinned to CPUs 0-3, which are two physical cores (four SMT threads); the load generator gets the other two cores. Absolute numbers shifted by up to 30% between sessions on this laptop (boost/thermal), so read the ratios and ranges, not single figures. The `wal_*` columns of `matrix.csv` are server-side counters over the measured window only (preload excluded); table C's batch size is `wal_records / wal_commits` and mean fsync is `wal_fsync_ns / wal_fsyncs`. Repeat a run into another directory with `OUT=bench/results/run2 bench/run_all.sh ...` and report medians.
 
 | A. shards (4 I/O threads, no WAL, 90% reads) | ops/s | p50 µs | p99 µs | p99.9 µs |
 |---|---|---|---|---|
-| 1 / 2 / 4 / 8 shards | … | … | … | … |
+| 1 | 220,347 (218,948-289,984) | 535 | 1,499 | 3,880 |
+| 2 | 219,742 (218,514-285,818) | 526 | 1,996 | 4,624 |
+| 4 | 208,115 (206,065-217,392) | 521 | 2,326 | 4,699 |
+| 8 | 189,274 (188,657-192,806) | 561 | 2,646 | 4,752 |
 
-| B. I/O threads (4 shards) | ops/s | p99 µs |
+| B. I/O threads (4 shards, no WAL, 90% reads) | ops/s | p99 µs |
 |---|---|---|
-| 1 / 2 / 4 | … | … |
+| 1 | 89,806 (89,529-98,275) | 2,662 |
+| 2 | 159,641 (156,710-165,705) | 1,821 |
+| 4 | 211,506 (210,014-215,969) | 2,112 |
 
-| C. writes only, 4 shards, 2 I/O threads | ops/s | p99 µs | mean batch (records/commit) | mean fsync (µs) |
+| C. writes only, 4 shards, 2 I/O threads | ops/s | p99 µs | p99.9 µs | mean batch (records/commit) | mean fsync (µs) |
+|---|---|---|---|---|---|
+| no WAL | 157,448 (154,367-158,322) | 1,937 | 3,402 | - | - |
+| `none` | 148,081 (144,000-151,981) | 1,995 | 3,356 | 8.4 | - |
+| `everysec` | 143,579 (140,951-145,496) | 2,081 | 4,865 | 8.0 | 26,169 |
+| `always` (group commit) | 58,026 (56,382-58,918) | 3,676 | 8,386 | 17.9 | 1,165 |
+| `always --max-batch 1` (per-request fsync) | 2,819 (2,688-2,827) | 106,218 | 5,972,341 | 1.0 | 1,368 |
+| **group-commit gain: always / always --max-batch 1** | **20.9x** (20.5-21.0) | | | | |
+
+| C1. one shard + one I/O thread, writes only | ops/s | p99 µs | p99.9 µs | mean batch | mean fsync (µs) |
+|---|---|---|---|---|---|
+| `everysec` | 104,131 (104,066-105,301) | 2,288 | 25,842 | 53.3 | 35,852 |
+| `always` (group commit) | 83,739 (83,250-84,480) | 3,408 | 9,203 | 62.6 | 640 |
+| `always --max-batch 1` | 1,348 (1,342-1,353) | 166,722 | 179,678 | 1.0 | 723 |
+| **group-commit gain** | **62.4x** (61.8-62.4) | | | | |
+
+| C2. shards under `always` (2 I/O threads, writes only) | ops/s | p99 µs | records/commit | mean fsync (µs) |
 |---|---|---|---|---|
-| no WAL | … | … | – | – |
-| `none` | … | … | … | … |
-| `everysec` | … | … | … | … |
-| `always` (group commit) | … | … | … | … |
-| `always --max-batch 1` (per-request fsync) | … | … | 1 | … |
-| **group-commit gain Z = always / always --max-batch 1** | **…×** | | | |
+| 1 | 63,042 (62,540-64,814) | 13,410 | 62.4 | 818 |
+| 2 | 52,443 (51,423-53,459) | 21,703 | 35.6 | 1,254 |
+| 4 | 58,026 (56,382-58,918) | 3,676 | 17.9 | 1,165 |
+| 8 | 52,543 (49,938-53,226) | 9,827 | 9.0 | 1,286 |
 
-| C2. shards under `always` (2 I/O threads, writes only) | ops/s | p99 µs | records/commit |
-|---|---|---|---|
-| 1 / 2 / 4 / 8 shards | … | … | … |
-
-| D. value size / E. read share (4 shards, 2 I/O, no WAL) | ops/s | p99 µs |
+| D. value size (4 shards, 2 I/O, no WAL, 90% reads) | ops/s | p99 µs |
 |---|---|---|
-| 64 B / 1 KiB / 16 KiB values (90% reads) | … | … |
-| 100% / 50% / 0% reads (64 B) | … | … |
+| 64 B | 203,822 (199,746-203,832) | 1,421 |
+| 1 KiB | 184,897 (183,264-185,029) | 1,614 |
+| 16 KiB | 59,962 (59,552-60,032) | 4,269 |
 
-| F. vs Redis/Valkey (SET, 128 clients, 64 B, same disk) | ops/s | p99 |
+| E. read share (4 shards, 2 I/O, no WAL, 64 B) | ops/s | p99 µs |
 |---|---|---|
-| KVX `always`, 1 shard + 1 I/O thread | … | … |
-| Redis/Valkey `appendfsync always` | … | … |
-| KVX `everysec`, 1 shard + 1 I/O thread | … | … |
-| Redis/Valkey `appendfsync everysec` | … | … |
+| 100% reads | 183,490 (182,483-193,543) | 1,593 |
+| 50% reads | 171,206 (169,562-180,637) | 1,678 |
+| 0% reads | 160,352 (157,215-170,169) | 1,795 |
 
-Caveats for F: the Redis-compatible server (name and version in `redis.csv`) is measured with its own `*-benchmark` over RESP and KVX with its own HTTP load generator, so client and protocol costs differ; Redis executes commands on one thread, hence the
+| F. vs Redis-compatible server (SET, 128 clients, 64 B, same disk) | ops/s | p99 µs |
+|---|---|---|
+| KVX `always`, 1 shard + 1 I/O thread | 83,739 (83,250-84,480) | 3,408 |
+| Valkey/Redis `appendfsync always` | 48,833 (48,146-48,871) | 4,631 |
+| KVX `everysec`, 1 shard + 1 I/O thread | 104,131 (104,066-105,301) | 2,288 |
+| Valkey/Redis `appendfsync everysec` | 66,667 (63,727-66,997) | 2,783 |
+
+| G. store micro-benchmark (1,000,000 keys, 64 B values, one thread, median of 5) | insert ns | get-hit ns | 90/10 mixed ns | heap B/key |
+|---|---|---|---|---|
+| `std::unordered_map<string,string>` | 571 | 356 | 392 | 220 |
+| KVX `Store` | 267 | 328 | 333 | 136 |
+| KVX `Store`, capped at half the data (evicting) | 258 | 307 | 356 | n/a |
+
+What the tables show, and what they do not:
+* **Group commit** turns one fsync per request into one per batch: 21x more write throughput with 4 shards (17.9 records per commit) and 62x with one shard (62.6 per commit) than `--max-batch 1`. The `--max-batch 1` rows' tail latencies (seconds at p99.9 with 4 shards) are not meaningful: that mode scans the rings in a fixed order and serves one request per pass, which probably starves the later I/O thread; compare their throughput only.
+* **Durability cost** (4 shards, no WAL = 100%): `none` 94%, `everysec` 91%, `always` 37%.
+* **I/O threads scale** (1 to 4: 2.4x); **shards do not** on this workload (1 to 8: 220k to 189k). A request is cheap in the store (~0.3 us) and expensive in syscalls, so the HTTP path, not the store, is the bottleneck: 100% vs 0% reads differs by only 13%. With the server on only two physical cores, extra shard threads most likely just add scheduling overhead (not isolated by an experiment).
+* **Per-shard WALs do not add durable throughput on one device** (C2): one shard is fastest (63k). More shards split the same load into smaller batches (62 to 9 records per commit) and concurrent fsyncs on one ext4/NVMe take about 1.5x longer each (0.8 to 1.3 ms).
+* **`everysec` has a latency price**: its once-a-second fsync runs on the shard thread (26-36 ms mean), so with one shard its p99.9 is about 26 ms (C1) against a 2 ms p99; spread over 4 shards the stalls are shorter and rarer (C: p99.9 4.9 ms).
+
+Caveats for F (KVX was faster in this run, but this is not a ranking): the Redis-compatible server (name and version in `redis.csv`) is measured with its own `*-benchmark` over RESP and KVX with its own HTTP load generator, so client and protocol costs differ; Redis executes commands on one thread, hence the
 1-shard/1-I/O-thread KVX rows (KVX uses one more thread for I/O); both run on the same cores and disk. Treat it as a sanity comparison, not a ranking.
 
 ## Layout
@@ -129,5 +167,5 @@ Caveats for F: the Redis-compatible server (name and version in `redis.csv`) is 
 src/util      fd wrapper, SPSC ring, eventfd notifier, CRC32C, hash, log      src/shard     shard threads, batch loop, WAL integration
 src/net       epoll I/O thread (accept, buffers, backpressure)                 src/persist   WAL format + recovery, META/LOCK
 src/http      incremental parser, routing, request execution                   src/store     hash table, CLOCK, memory cap, TTL
-tests/        unit tests, shard stress (linearizability), functional, kill -9 harness      bench/  store micro-benchmark, load generator, matrix runner
+tests/        unit tests, shard stress (linearizability), functional, kill -9 harness      bench/  store micro-benchmark, load generator, matrix runner, summarizer
 ```

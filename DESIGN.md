@@ -94,6 +94,9 @@ Replay treats an already-expired PUT as a DELETE. `META` (magic, shard count, ha
 * **No compaction**: the WAL grows without bound (snapshots were scoped out of the core). Recovery time grows with log size; shards recover one after another.
 * **`--max-conns` is per I/O thread**; `SO_REUSEPORT` hashing decides placement, so one thread can reject while another has room. A latched shard's reads may observe its failed batch until restart.
 * **A corrupted length field** in a middle record that points past EOF is indistinguishable from a torn tail; recovery truncates there and logs the byte count.
+* **Per-shard WALs share one device.** Measured (README, C2): with all shards fsyncing to one NVMe/ext4 file system, more shards give smaller batches and slower fsyncs, so durable write throughput is highest with one shard. Independent logs remove software coordination, not the device.
+* **`everysec` fsyncs on the shard thread**, which stalls that shard for the length of the sync (26-36 ms measured). A background sync thread would avoid this; it is not built.
+* **`--max-batch 1` is a benchmark baseline, not a mode:** the batch loop visits rings in fixed order, so with a batch of one the second I/O thread can starve. The default is unaffected (64 per ring per pass).
 * No auth, TLS, replication or IPv6.
 
 ## 7. Verification
@@ -103,7 +106,7 @@ Replay treats an already-expired PUT as a DELETE. `META` (magic, shard count, ha
 | Parser, store, WAL | Unit tests: parser rejections; store vs `std::unordered_map` over 200k random ops; WAL truncated at every byte offset, every torn-tail/refusal rule, META, injected `fdatasync`/`write` failures, expiry replay |
 | No races, no memory errors | ASan/UBSan and TSan run the whole suite, including the server with 1 and 3 I/O threads |
 | Per-key linearizability (single writer), sleep protocol | `tests/test_shards.cpp`: 4 threads x 8 requests in flight against tiny rings; each read must match an operation between the last acknowledged and last issued one and never go backwards. Disabling `notify()` trips its lost-wake-up watchdog |
-| Crash consistency | `tests/crash_harness.py`: SIGKILL at random points, single-writer clients with issued/acknowledged logs, every key checked after every restart (runs in README). A deliberately lossy server is caught immediately |
+| Crash consistency | `tests/crash_harness.py`: SIGKILL at random points, single-writer clients with issued/acknowledged logs, every key checked after every restart (results in README: 1,500 kills over the three modes plus 100 large-value kills with 16 real torn tails, 0 lost acknowledged writes). A deliberately lossy server is caught immediately |
 | Backpressure | Slow-reader test: a non-reading client pipelining 400 x 512 KiB GETs gets ~6 served; RSS growth is within noise |
 
 **Not demonstrated:** `fdatasync` durability against real power loss (SIGKILL leaves the page cache intact; argued from the code and the failure-injection test), behaviour on filesystems with unusual flush semantics, and any multi-writer-per-key ordering beyond what a single shard thread serialises trivially.
