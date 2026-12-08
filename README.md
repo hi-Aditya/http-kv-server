@@ -89,7 +89,15 @@ Tested by a deterministic crash at each of the four protocol steps, corruption a
 ```bash
 python3 tests/crash_harness.py build/release/kvx --kills 500 --snapshot-kb 8 --keys 20     # many compactions per run; also try --mode everysec / none
 ```
-Crash safety, measured in the development sandbox (not a benchmark): 150 / 100 / 100 kills in `always` / `everysec` / `none` with `--snapshot-kb 8`: 0 violations, with 48 / 41 / 32 restarts that found an interrupted compaction.
+Crash safety with compaction (`bench/results/crash_snap_<mode>.txt`; 500 `kill -9`s per mode, 4 shards, 8 clients x 20 keys, `--snapshot-kb 8` so kills land inside compactions; single runs). "Interrupted compactions" counts shard recoveries that found and cleaned leftovers of a compaction cut short by the kill:
+
+| mode | kills | keys verified | in-flight applied / lost | interrupted compactions | **lost acknowledged writes** |
+|---|---|---|---|---|---|
+| always | 500 | 80,160 | 110 / 3,859 | 21 | **0** |
+| everysec | 500 | 80,160 | 111 / 3,863 | 20 | **0** |
+| none | 500 | 80,160 | 132 / 3,849 | 16 | **0** |
+
+As before, SIGKILL kills the process, not the machine, so this tests the protocol's ordering and recovery, not `fsync` or power loss.
 
 Pause and restart time, on the benchmark laptop (`bench/snapshot_pause.sh`; raw: `bench/results/snapshot.csv`; **one run, not a median of three**). One shard, `everysec`, 128 B values, write-only, default `--snapshot-kb 65536`; "pause" is the last compaction, during which the shard serves nothing:
 
