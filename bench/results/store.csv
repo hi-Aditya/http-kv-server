@@ -1,0 +1,4 @@
+impl,keys,value_bytes,insert_ns,get_hit_ns,mixed_90_10_ns,heap_bytes_per_key
+std::unordered_map,1000000,64,571.4,356.0,391.9,219.6
+kvx,1000000,64,266.9,328.3,332.7,136.4
+kvx-evict,1000000,64,258.0,307.4,355.7,64.0

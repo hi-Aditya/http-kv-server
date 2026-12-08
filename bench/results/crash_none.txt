@@ -1,0 +1,12 @@
+seed=1796629541 mode=none log_dir=/tmp/kvx_crash_yax8weiz
+  50 kills, 0 violations, 172286 ops issued
+  100 kills, 0 violations, 347011 ops issued
+  150 kills, 0 violations, 511507 ops issued
+  200 kills, 0 violations, 682132 ops issued
+  250 kills, 0 violations, 851417 ops issued
+  300 kills, 0 violations, 1010357 ops issued
+  350 kills, 0 violations, 1179967 ops issued
+  400 kills, 0 violations, 1373773 ops issued
+  450 kills, 0 violations, 1524233 ops issued
+  500 kills, 0 violations, 1700019 ops issued
+RESULT kills=500 verified_keys=24048 inflight_applied=117 inflight_lost=3857 issued_ops=1700019 torn_tail_recoveries=0 violations=0 clean_exit_rc=0 mode=none seed=1796629541

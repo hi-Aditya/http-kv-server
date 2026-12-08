@@ -1,0 +1,5 @@
+seed=1796632051 mode=always log_dir=/home/adiman/kvx-crash-big free=142.8GB
+note: the WAL is never compacted; large values grow it by roughly 25 MB per kill
+  50 kills, 0 violations, 36623 ops issued
+  100 kills, 0 violations, 64285 ops issued
+RESULT kills=100 verified_keys=4848 inflight_applied=468 inflight_lost=332 issued_ops=64285 torn_tail_recoveries=16 violations=0 clean_exit_rc=0 mode=always seed=1796632051
