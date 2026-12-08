@@ -1,0 +1,12 @@
+seed=1796730465 mode=always log_dir=/tmp/kvx_crash_k9n92pw1 free=3.0GB
+  50 kills, 0 violations, 202549 ops issued
+  100 kills, 0 violations, 418609 ops issued
+  150 kills, 0 violations, 614923 ops issued
+  200 kills, 0 violations, 805851 ops issued
+  250 kills, 0 violations, 1008211 ops issued
+  300 kills, 0 violations, 1212913 ops issued
+  350 kills, 0 violations, 1404300 ops issued
+  400 kills, 0 violations, 1587984 ops issued
+  450 kills, 0 violations, 1804093 ops issued
+  500 kills, 0 violations, 1993902 ops issued
+RESULT kills=500 verified_keys=80160 inflight_applied=110 inflight_lost=3859 issued_ops=1993902 torn_tail_recoveries=0 interrupted_compactions=21 violations=0 clean_exit_rc=0 mode=always seed=1796730465

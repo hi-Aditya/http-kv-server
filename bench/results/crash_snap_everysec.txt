@@ -1,0 +1,12 @@
+seed=1796730569 mode=everysec log_dir=/tmp/kvx_crash_87bh4geo free=2.9GB
+  50 kills, 0 violations, 212068 ops issued
+  100 kills, 0 violations, 419220 ops issued
+  150 kills, 0 violations, 594916 ops issued
+  200 kills, 0 violations, 776885 ops issued
+  250 kills, 0 violations, 947339 ops issued
+  300 kills, 0 violations, 1135277 ops issued
+  350 kills, 0 violations, 1301490 ops issued
+  400 kills, 0 violations, 1466075 ops issued
+  450 kills, 0 violations, 1650877 ops issued
+  500 kills, 0 violations, 1819470 ops issued
+RESULT kills=500 verified_keys=80160 inflight_applied=111 inflight_lost=3863 issued_ops=1819470 torn_tail_recoveries=0 interrupted_compactions=20 violations=0 clean_exit_rc=0 mode=everysec seed=1796730569
