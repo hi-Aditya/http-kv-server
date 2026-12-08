@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """KVX M1 functional tests: semantics, pipelining, 1k connections, conn cap, slow reader.
 Usage: functional.py /path/to/kvx   (spawns its own server instances on ephemeral ports)"""
-import os, re, resource, signal, socket, subprocess, sys, time
+import os, re, resource, signal, socket, subprocess, sys, tempfile, time
 
 BIN = sys.argv[1]
+EXTRA = os.environ.get("KVX_ARGS", "").split()   # e.g. "--shards 4 --io-threads 3" for the multi-thread run
 MAX_BODY = 1024 * 1024
 failures = []
 
@@ -14,10 +15,14 @@ def check(cond, msg):
 
 class Server:
     def __init__(self, *args):
-        self.p = subprocess.Popen([BIN, "--port", "0", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.err = tempfile.TemporaryFile()   # a file, not a pipe: sanitizer reports can be large
+        self.p = subprocess.Popen([BIN, "--port", "0", *EXTRA, *args], stdout=subprocess.PIPE, stderr=self.err, text=True)
         m = re.match(r"listening (\S+):(\d+)", self.p.stdout.readline())
-        assert m, "server did not start: " + self.p.stderr.read()
+        assert m, "server did not start: " + self.stderr_text()
         self.port = int(m.group(2))
+    def stderr_text(self):
+        self.err.seek(0)
+        return self.err.read().decode(errors="replace")
     def conn(self, rcvbuf=None):
         s = socket.socket()
         if rcvbuf: s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
@@ -34,6 +39,7 @@ class Server:
         try: rc = self.p.wait(10)
         except subprocess.TimeoutExpired: self.p.kill(); rc = -1
         check(rc == 0, f"clean shutdown on SIGTERM (rc={rc})")
+        if rc != 0: print(self.stderr_text()[-4000:])
 
 def recv_response(s, buf=b""):
     """Read one response; returns (status, headers, body, leftover)."""
@@ -137,7 +143,7 @@ def test_1k_connections(srv):
     check(srv.metric("kvx_connections_active") <= 2, "connections released after close")
 
 def test_conn_cap():
-    srv = Server("--max-conns", "8")
+    srv = Server("--max-conns", "8", "--io-threads", "1")
     held = [srv.conn() for _ in range(8)]
     for s in held: request(s, "GET", "/health")
     extra = srv.conn()
@@ -204,7 +210,7 @@ def test_ttl():
     srv.stop()
 
 def test_mem_limit_small():
-    srv = Server("--mem-mb", "1")
+    srv = Server("--mem-mb", "1", "--shards", "1")
     s = srv.conn()
     check(metrics(srv)["kvx_memory_limit_bytes"] == 1 << 20, "limit reported")
     check(request(s, "PUT", "/kv/huge", b"x" * MAX_BODY)[0] == 413, "1 MiB value under 1 MiB cap -> 413")
@@ -256,12 +262,159 @@ def test_write_flood():
     print(f"  baseline RSS before flood: {base/1024:.1f} MB")
     srv.stop()
 
+def labeled(srv, name):
+    s = srv.conn(); body = request(s, "GET", "/metrics")[2].decode(); s.close()
+    return [int(m.group(1)) for m in re.finditer(rf'^{name}\{{shard="\d+"\}} (\d+)$', body, re.M)]
+
+def test_shard_spread():
+    srv = Server("--shards", "4", "--io-threads", "1")
+    check(flood(srv, [(f"spread{i}", b"v") for i in range(800)]), "800 puts accepted")
+    reqs = labeled(srv, "kvx_shard_requests_total")
+    check(len(reqs) == 4 and sum(reqs) == 800 and min(reqs) > 120, f"keys spread over all shards: {reqs}")
+    check(labeled(srv, "kvx_shard_queue_depth") == [0, 0, 0, 0], "queues drained")
+    s = srv.conn()
+    check(all(request(s, "GET", f"/kv/spread{i}")[2] == b"v" for i in range(0, 800, 7)), "every key readable via its shard")
+    srv.stop()
+
+def test_overload():
+    # Tiny request ring + a burst from many connections: excess is shed with 503, never queued.
+    srv = Server("--shards", "1", "--io-threads", "1", "--ring-slots", "2")
+    n = 300
+    socks = [srv.conn() for _ in range(n)]
+    for i, s in enumerate(socks): s.sendall(req_bytes("PUT", f"/kv/o{i}", b"v"))
+    codes = [recv_response(s)[0] for s in socks]
+    shed = codes.count(503)
+    check(set(codes) <= {201, 503} and shed > 0 and codes.count(201) > 0, f"burst: {codes.count(201)} stored, {shed} shed")
+    check(labeled_or_metric(srv, "kvx_overloaded_total") == shed, "overloaded counter matches shed responses")
+    for i, s in enumerate(socks):   # shed requests stored nothing; accepted ones are all there
+        st = request(s, "GET", f"/kv/o{i}")[0]
+        if codes[i] == 201: check(st == 200, f"accepted put o{i} present")
+        else: check(st in (404, 503), f"shed put o{i} absent")
+    check(request(srv.conn(), "PUT", "/kv/after", b"ok")[0] == 201, "server healthy after overload")
+    print(f"  overload: {codes.count(201)} stored, {shed} shed of {n}")
+    srv.stop()
+
+def labeled_or_metric(srv, name): return metrics(srv)[name]
+
+def test_shutdown_under_load():
+    # SIGTERM while requests are in flight at the shards must neither hang nor touch freed memory.
+    for it in range(12):
+        srv = Server("--shards", "4", "--io-threads", "2")
+        socks = [srv.conn() for _ in range(64)]
+        for i, s in enumerate(socks): s.sendall(req_bytes("PUT", f"/kv/sd{i}", b"x" * 100000))
+        time.sleep(0.002 * (it % 4))
+        srv.stop()
+        for s in socks: s.close()
+
+def start_fails(*args):
+    r = subprocess.run([BIN, "--port", "0", *EXTRA, *args], capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stderr
+
+def wal_files(d): return sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".wal"))
+
+def test_persistence():
+    import shutil
+    for mode in ("always", "everysec", "none"):
+        d = tempfile.mkdtemp(prefix="kvx_fn_")
+        args = ["--data-dir", d, "--durability", mode, "--shards", "4"]
+        srv = Server(*args); s = srv.conn()
+        check(all(request(s, "PUT", f"/kv/p{i}", f"v{i}".encode())[0] == 201 for i in range(300)), f"{mode}: puts")
+        check(all(request(s, "DELETE", f"/kv/p{i}")[0] == 204 for i in range(0, 300, 3)), f"{mode}: deletes")
+        request(s, "PUT", "/kv/ttlkey?ttl=1", b"t"); request(s, "PUT", "/kv/long?ttl=3600", b"l")
+        big = os.urandom(MAX_BODY); request(s, "PUT", "/kv/big", big)
+        m = metrics(srv)
+        check(m["kvx_wal_records_total"] == 300 + 100 + 3 and m["kvx_wal_commits_total"] >= 1, f"{mode}: wal metrics {m['kvx_wal_records_total']}")
+        check(m["kvx_wal_fsyncs_total"] == (m["kvx_wal_commits_total"] if mode == "always" else m["kvx_wal_fsyncs_total"]) and
+              (mode != "none" or m["kvx_wal_fsyncs_total"] == 0), f"{mode}: fsync count matches the mode")
+        s.close()
+        srv.stop()                                   # clean shutdown (SIGTERM)
+        time.sleep(1.3)                              # ttlkey expires while the server is down
+        srv = Server(*args); s = srv.conn()
+        ok = all((request(s, "GET", f"/kv/p{i}")[0] == 404) if i % 3 == 0 else (request(s, "GET", f"/kv/p{i}")[2] == f"v{i}".encode()) for i in range(300))
+        check(ok, f"{mode}: state intact after clean restart")
+        check(request(s, "GET", "/kv/ttlkey")[0] == 404 and request(s, "GET", "/kv/long")[2] == b"l", f"{mode}: expiry honoured across restart")
+        check(request(s, "GET", "/kv/big")[2] == big, f"{mode}: 1 MiB value survives restart")
+        request(s, "PUT", "/kv/after", b"kill9")
+        srv.p.kill(); srv.p.wait(); s.close()      # kill -9: no clean shutdown
+        srv = Server(*args); s = srv.conn()
+        check(request(s, "GET", "/kv/after")[2] == b"kill9" and request(s, "GET", "/kv/p1")[2] == b"v1", f"{mode}: state intact after kill -9")
+        s.close(); srv.stop()
+        if mode != "always": shutil.rmtree(d); continue
+
+        rc, err = start_fails(*args[:-1], "2")       # same dir, different shard count
+        check(rc != 0 and "resharding" in err, "refuses a different --shards")
+        srv = Server(*args)
+        rc, err = start_fails(*args)
+        check(rc != 0 and "locked" in err, "second server on the same data dir refused")
+        srv.stop()
+        biggest = max(wal_files(d), key=os.path.getsize)
+        with open(biggest, "r+b") as f:             # simulate a torn append: chop the last record's tail
+            f.truncate(os.path.getsize(biggest) - 5)
+        srv = Server(*args); s = srv.conn()
+        check("torn tail" in srv.stderr_text() and metrics(srv)["kvx_keys"] >= 200, "torn tail truncated and logged, server starts")
+        s.close(); srv.stop()
+        with open(biggest, "r+b") as f:             # damage in the middle of acknowledged data
+            f.seek(40); b = f.read(1); f.seek(40); f.write(bytes([b[0] ^ 0xFF]))
+        rc, err = start_fails(*args)
+        check(rc != 0 and "corrupt" in err, "mid-log corruption refuses to start")
+        shutil.rmtree(d)
+
+def test_group_commit():
+    import shutil, threading
+    def run(*extra):
+        d = tempfile.mkdtemp(prefix="kvx_fn_")
+        srv = Server("--data-dir", d, "--durability", "always", "--shards", "1", "--io-threads", "1", *extra)
+        socks = [srv.conn() for _ in range(64)]
+        def worker(i):
+            for j in range(40): request(socks[i], "PUT", f"/kv/g{i}_{j}", b"x")
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(64)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        m = metrics(srv)
+        srv.stop(); shutil.rmtree(d)
+        return m
+    m = run()
+    check(m["kvx_wal_records_total"] == 64 * 40 and m["kvx_wal_fsyncs_total"] == m["kvx_wal_commits_total"], "every write logged, one fsync per commit")
+    print(f"  group commit: {m['kvx_wal_records_total']} records in {m['kvx_wal_commits_total']} commits / {m['kvx_wal_fsyncs_total']} fsyncs")
+    m1 = run("--max-batch", "1")
+    check(m1["kvx_wal_commits_total"] == m1["kvx_wal_records_total"] == 64 * 40, "--max-batch 1: one commit (and fsync) per request")
+
+def test_snapshots():
+    import shutil
+    d = tempfile.mkdtemp(prefix="kvx_fn_")
+    args = ["--data-dir", d, "--durability", "always", "--shards", "2", "--snapshot-kb", "16"]
+    srv = Server(*args); s = srv.conn()
+    want = {}
+    for i in range(6000):                       # 50 hot keys overwritten again and again: the log would grow ~600 KB
+        k = f"s{i % 50}"; v = f"v{i}".encode()
+        check_ok = request(s, "PUT", f"/kv/{k}", v)[0] in (200, 201)
+        if not check_ok: check(False, "snapshot test: put failed"); break
+        want[k] = v
+    for i in range(0, 50, 5):
+        request(s, "DELETE", f"/kv/s{i}"); want.pop(f"s{i}")
+    m = metrics(srv)
+    check(m["kvx_snapshots_total"] >= 4 and m["kvx_snapshot_failures_total"] == 0, f"snapshots taken ({m['kvx_snapshots_total']})")
+    total = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d) if f.endswith((".wal", ".snap")))
+    check(total < 120_000, f"disk use stays bounded by compaction ({total} bytes)")
+    check(len(wal_files(d)) == 2 and not any(f.endswith(".tmp") for f in os.listdir(d)), "one live log per shard, no temp files")
+    s.close(); srv.p.kill(); srv.p.wait()      # kill -9 after compactions
+    srv = Server(*args); s = srv.conn()
+    ok = all(request(s, "GET", f"/kv/s{i}")[2] == want[f"s{i}"] if f"s{i}" in want else request(s, "GET", f"/kv/s{i}")[0] == 404 for i in range(50))
+    check(ok and "recovered generation" in srv.stderr_text(), "state intact after kill -9 across generations")
+    s.close(); srv.stop()
+    snap = next(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".snap"))
+    with open(snap, "r+b") as f:                # a damaged snapshot is never skipped over
+        f.seek(60); b = f.read(1); f.seek(60); f.write(bytes([b[0] ^ 0xFF]))
+    rc, err = start_fails(*args)
+    check(rc != 0 and "snapshot" in err and "refusing" in err, "damaged snapshot refuses to start")
+    shutil.rmtree(d)
+
 def main():
     srv = Server("--idle-ms", "5000")
     for t in (test_semantics, test_protocol, test_1k_connections):
         print("==", t.__name__); t(srv)
     srv.stop()
-    for t in (test_ttl, test_mem_limit_small, test_write_flood, test_conn_cap, test_slow_reader):
+    for t in (test_ttl, test_mem_limit_small, test_write_flood, test_shard_spread, test_overload, test_conn_cap,
+              test_slow_reader, test_shutdown_under_load, test_persistence, test_snapshots, test_group_commit):
         print("==", t.__name__); t()
     print("FAILED" if failures else "all functional tests passed")
     sys.exit(1 if failures else 0)

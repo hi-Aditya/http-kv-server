@@ -1,0 +1,7 @@
+# server: Valkey server v=9.2.1 sha=d1a55172:1 malloc=jemalloc-5.4.0 bits=64 build=6583a9651771da9e
+# appendfsync=always SET, 128 clients, 64 B values, 100000 keys, pipeline 1
+"test","rps","avg_latency_ms","min_latency_ms","p50_latency_ms","p95_latency_ms","p99_latency_ms","p999_latency_ms","max_latency_ms"
+"SET","48146.36","2.468","0.912","2.295","3.743","4.671","8.199","11.975"
+# appendfsync=everysec SET, 128 clients, 64 B values, 100000 keys, pipeline 1
+"test","rps","avg_latency_ms","min_latency_ms","p50_latency_ms","p95_latency_ms","p99_latency_ms","p999_latency_ms","max_latency_ms"
+"SET","66666.66","1.211","0.440","1.071","1.999","2.799","4.455","22.319"

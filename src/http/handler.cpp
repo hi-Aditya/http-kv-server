@@ -50,51 +50,62 @@ bool parse_ttl(std::string_view query, int64_t& ttl_ms) {
 
 }  // namespace
 
-void handle(Store& store, Metrics& metrics, const Request& rq, int64_t now, std::string& out) {
+Route route(const Request& rq, std::string& keybuf, KvCall& call, std::string& out) {
   const bool ka = rq.keep_alive;
+  auto reply = [&](int status, std::string_view body = "") {
+    append_response(out, status, body, ka);
+    return Route::Local;
+  };
   const size_t qpos = rq.target.find('?');
   std::string_view path = rq.target.substr(0, qpos);
   std::string_view query = qpos == std::string_view::npos ? std::string_view{} : rq.target.substr(qpos + 1);
 
-  if (path == "/health") {
-    if (rq.method != Method::Get) return append_response(out, 405, "", ka);
-    return append_response(out, 200, "ok\n", ka);
-  }
-  if (path == "/metrics") {
-    if (rq.method != Method::Get) return append_response(out, 405, "", ka);
-    std::string body;
-    metrics.render(body, store.stats());
-    return append_response(out, 200, body, ka, "text/plain; version=0.0.4");
-  }
-  if (!path.starts_with("/kv/")) return append_response(out, 404, "not found\n", ka);
+  if (path == "/health") return rq.method == Method::Get ? reply(200, "ok\n") : reply(405);
+  if (path == "/metrics") return rq.method == Method::Get ? Route::Metrics : reply(405);
+  if (!path.starts_with("/kv/")) return reply(404, "not found\n");
 
-  std::string buf;
   std::string_view key;
-  if (!decode_key(path.substr(4), buf, key) || key.empty() || key.size() > kMaxKey)
-    return append_response(out, 400, "bad key\n", ka);
-
+  if (!decode_key(path.substr(4), keybuf, key) || key.empty() || key.size() > kMaxKey) return reply(400, "bad key\n");
+  call.key = key;
   switch (rq.method) {
-    case Method::Get:
-      if (std::string_view v; store.get(key, now, v))
-        return append_response(out, 200, v, ka, "application/octet-stream");
-      return append_response(out, 404, "not found\n", ka);
-    case Method::Put: {
-      int64_t ttl_ms;
-      if (!parse_ttl(query, ttl_ms)) return append_response(out, 400, "bad ttl\n", ka);
-      switch (store.put(key, rq.body, ttl_ms, now)) {
-        case PutResult::Created: return append_response(out, 201, "", ka);
-        case PutResult::Replaced: return append_response(out, 200, "", ka);
-        case PutResult::TooLarge: return append_response(out, 413, "value exceeds memory limit\n", ka);
-        case PutResult::NoMemory: return append_response(out, 503, "out of memory\n", ka);
-      }
-      return append_response(out, 500, "", ka);
-    }
-    case Method::Delete:
-      return store.del(key, now) ? append_response(out, 204, "", ka)
-                                 : append_response(out, 404, "not found\n", ka);
-    default:
-      return append_response(out, 405, "", ka);
+    case Method::Get: call.op = Op::Get; return Route::Kv;
+    case Method::Delete: call.op = Op::Del; return Route::Kv;
+    case Method::Put:
+      call.op = Op::Put;
+      if (!parse_ttl(query, call.ttl_ms)) return reply(400, "bad ttl\n");
+      return Route::Kv;
+    default: return reply(405);
   }
+}
+
+Mutation execute(Store& store, const KvCall& call, std::string_view value, bool ka, int64_t now, bool read_only,
+                 std::string& out) {
+  if (read_only && call.op != Op::Get) {
+    append_response(out, 503, "read-only: write-ahead log failed\n", ka);
+    return {};
+  }
+  switch (call.op) {
+    case Op::Get:
+      if (std::string_view v; store.get(call.key, now, v)) append_response(out, 200, v, ka, "application/octet-stream");
+      else append_response(out, 404, "not found\n", ka);
+      return {};
+    case Op::Put: {
+      const int64_t expire = call.ttl_ms > 0 ? now + call.ttl_ms : 0;
+      switch (store.put(call.key, value, call.ttl_ms, now)) {
+        case PutResult::Created: append_response(out, 201, "", ka); return {Mutation::Put, expire};
+        case PutResult::Replaced: append_response(out, 200, "", ka); return {Mutation::Put, expire};
+        case PutResult::TooLarge: append_response(out, 413, "value exceeds memory limit\n", ka); return {};
+        case PutResult::NoMemory: append_response(out, 503, "out of memory\n", ka); return {};
+      }
+      append_response(out, 500, "", ka);
+      return {};
+    }
+    case Op::Del:
+      if (store.del(call.key, now)) { append_response(out, 204, "", ka); return {Mutation::Del, 0}; }
+      append_response(out, 404, "not found\n", ka);
+      return {};
+  }
+  return {};
 }
 
 }  // namespace kvx::http

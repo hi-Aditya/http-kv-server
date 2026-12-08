@@ -1,0 +1,12 @@
+seed=1796629221 mode=always log_dir=/tmp/kvx_crash_178bfkgt
+  50 kills, 0 violations, 207303 ops issued
+  100 kills, 0 violations, 399023 ops issued
+  150 kills, 0 violations, 600992 ops issued
+  200 kills, 0 violations, 766697 ops issued
+  250 kills, 0 violations, 915545 ops issued
+  300 kills, 0 violations, 1091084 ops issued
+  350 kills, 0 violations, 1264188 ops issued
+  400 kills, 0 violations, 1419150 ops issued
+  450 kills, 0 violations, 1594993 ops issued
+  500 kills, 0 violations, 1739088 ops issued
+RESULT kills=500 verified_keys=24048 inflight_applied=94 inflight_lost=3879 issued_ops=1739088 torn_tail_recoveries=0 violations=0 clean_exit_rc=0 mode=always seed=1796629221

@@ -1,0 +1,35 @@
+# durability shards=4 io=2 durability=none max_batch=1000000
+kvx_wal_commits_total 352824
+kvx_wal_records_total 2357377
+kvx_wal_fsyncs_total 0
+kvx_wal_fsync_nanoseconds_total 0
+# durability shards=4 io=2 durability=everysec max_batch=1000000
+kvx_wal_commits_total 360888
+kvx_wal_records_total 2285270
+kvx_wal_fsyncs_total 80
+kvx_wal_fsync_nanoseconds_total 1517868970
+# durability shards=4 io=2 durability=always max_batch=1000000
+kvx_wal_commits_total 130461
+kvx_wal_records_total 640422
+kvx_wal_fsyncs_total 130461
+kvx_wal_fsync_nanoseconds_total 116672425790
+# durability shards=4 io=2 durability=always max_batch=1
+kvx_wal_commits_total 135629
+kvx_wal_records_total 135629
+kvx_wal_fsyncs_total 135629
+kvx_wal_fsync_nanoseconds_total 120631591898
+# single shards=1 io=1 durability=everysec max_batch=1000000
+kvx_wal_commits_total 123745
+kvx_wal_records_total 1357815
+kvx_wal_fsyncs_total 20
+kvx_wal_fsync_nanoseconds_total 707979962
+# single shards=1 io=1 durability=always max_batch=1000000
+kvx_wal_commits_total 111331
+kvx_wal_records_total 808812
+kvx_wal_fsyncs_total 111331
+kvx_wal_fsync_nanoseconds_total 77175801554
+# single shards=1 io=1 durability=always max_batch=1
+kvx_wal_commits_total 116438
+kvx_wal_records_total 116438
+kvx_wal_fsyncs_total 116438
+kvx_wal_fsync_nanoseconds_total 85779053943
